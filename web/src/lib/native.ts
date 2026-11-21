@@ -12,14 +12,22 @@ export interface NativeStatus {
   width: number;
   height: number;
   bitrate: number;
+  targetBitrate: number;
   audio: boolean;
   codec: string;
+  rateControl: string;
   error: string;
 }
 
 interface NativeCapture {
   Sources(): Promise<NativeSource[]>;
-  Start(nick: string, token: string, sourceId: string, audio: boolean): Promise<string>;
+  Start(
+    nick: string,
+    token: string,
+    sourceId: string,
+    audio: boolean,
+    codec: 'h265' | 'h264',
+  ): Promise<string>;
   Stop(): Promise<void>;
   Status(): Promise<NativeStatus>;
 }

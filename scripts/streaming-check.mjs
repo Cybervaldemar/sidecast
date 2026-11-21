@@ -14,7 +14,6 @@ const binary = resolve(
 const directory = mkdtempSync(resolve(tmpdir(), 'sidecast-streaming-'));
 const seconds = Number(process.env.SIDECAST_TEST_SECONDS || 25);
 const loss = Number(process.env.SIDECAST_PACKET_LOSS || 0.5);
-const bitrates = (process.env.SIDECAST_TEST_BITRATES || '6,12,20').split(',').map(Number);
 const width = Number(process.env.SIDECAST_TEST_WIDTH || 2560);
 const height = Number(process.env.SIDECAST_TEST_HEIGHT || 1440);
 const videoPriority = process.env.SIDECAST_VIDEO_PRIORITY || 'resolution';
@@ -23,7 +22,7 @@ if (!Number.isFinite(seconds) || seconds < 3)
 if (!['resolution', 'motion'].includes(videoPriority))
   throw new Error('Invalid SIDECAST_VIDEO_PRIORITY');
 if (!existsSync(binary)) throw new Error('Build Sidecast before running the streaming check');
-const server = spawn(binary, ['--no-tray', '--listen', ':0', '--data', directory], {
+const server = spawn(binary, ['--no-tray', '--listen', '127.0.0.1:0', '--data', directory], {
   windowsHide: true,
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -185,7 +184,7 @@ try {
   if (new URL(viewerURL).pathname !== '/watch/motion-check')
     throw new Error('Copied stream link is invalid');
   const viewer = await viewerContext.newPage();
-  await viewer.goto(viewerURL);
+  await viewer.goto(new URL(new URL(viewerURL).pathname, origin).href);
   const cdp = await viewerContext.newCDPSession(viewer);
   await cdp.send('Network.emulateNetworkConditionsByRule', {
     matchedNetworkConditions: [
@@ -204,8 +203,10 @@ try {
     `Streaming artifacts: ${directory}; Chrome ${browser.version()}; ${width}x${height}, ${videoPriority} priority; simulated packet loss ${loss}%`,
   );
   await studio.locator('#video-priority').selectOption(videoPriority);
-  for (const bitrate of bitrates) {
-    await studio.locator('#bitrate').selectOption(String(bitrate));
+  const bitrate = await studio.evaluate(async () =>
+    (await (await fetch('/api/config')).json()).maxVideoBitrate / 1_000_000,
+  );
+  for (const capMbps of [bitrate]) {
     await studio.getByRole('button', { name: 'Начать трансляцию', exact: true }).click();
     const warmupSamples = [];
     const warmupStarted = Date.now();
@@ -227,8 +228,9 @@ try {
         )
         .toBeGreaterThan(60);
       warmupStage = 'audio';
-      if (await viewer.locator('video').evaluate((video) => video.muted))
-        await viewer.getByRole('button', { name: 'Включить звук', exact: true }).click();
+      await viewer.locator('video').evaluate((video) => {
+        video.muted = false;
+      });
       await expect.poll(() => viewer.locator('video').evaluate((video) => video.muted)).toBe(false);
       await expect
         .poll(async () => (await snapshot(viewer, false)).audio?.totalAudioEnergy || 0, {
@@ -248,7 +250,7 @@ try {
       results.push({
         passed: false,
         stage: `${warmupStage}-warmup`,
-        capMbps: bitrate,
+        capMbps,
         failures: [String(error)],
         durationSeconds: (Date.now() - warmupStarted) / 1000,
         sampleCount: warmupSamples.length,
@@ -283,7 +285,7 @@ try {
       samples.push({ elapsedMs: Date.now() - started, publisher, receiver });
       if (samples.length % 5 === 0)
         console.log(
-          `${bitrate} Mbit/s cap, ${Math.round((Date.now() - started) / 1000)} s: ${receiver.framesPerSecond ?? 0} FPS, freezes ${receiver.freezeCount ?? 'unavailable'}, peers ${receiver.connections}`,
+          `${capMbps} Mbit/s cap, ${Math.round((Date.now() - started) / 1000)} s: ${receiver.framesPerSecond ?? 0} FPS, freezes ${receiver.freezeCount ?? 'unavailable'}, peers ${receiver.connections}`,
         );
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
@@ -338,6 +340,10 @@ try {
       failures.push(`Viewer decoded no new frames for ${Math.round(maxDecodeStallMs)} ms`);
     if (last.receiver.connections !== first.receiver.connections)
       failures.push('Viewer reconnected during playback');
+    if (samples.some((sample) => sample.publisher.state !== 'connected'))
+      failures.push('Publisher connection was interrupted during playback');
+    if (server.exitCode !== null)
+      failures.push(`Server exited during playback: ${server.exitCode}`);
     if (videoPriority === 'resolution') {
       for (const side of ['publisher', 'receiver']) {
         const dimensions = samples.map((sample) => [
@@ -362,7 +368,7 @@ try {
       width,
       height,
       videoPriority,
-      capMbps: bitrate,
+      capMbps,
       durationSeconds: duration,
       codec: last.receiver.codec,
       sentMbps: rate('publisher', 'bytesSent', 8e-6),
@@ -404,7 +410,7 @@ try {
     await expect(
       viewer.getByRole('heading', { name: 'motion-check сейчас не в эфире' }),
     ).toBeVisible({ timeout: 10000 });
-    expect(failures, `Streaming regression at ${bitrate} Mbit/s; details: ${directory}`).toEqual(
+    expect(failures, `Streaming regression at ${capMbps} Mbit/s; details: ${directory}`).toEqual(
       [],
     );
   }

@@ -6,11 +6,14 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	variant "github.com/deploymenttheory/go-bindings-win32/bindings/win32/system/variant"
 	"github.com/go-mswin/screencapture"
+	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 	"sidecast/internal/channels"
 	"sidecast/internal/media"
@@ -110,7 +113,7 @@ func TestNativeWindowStreamLive(t *testing.T) {
 	if source == "" {
 		t.Skip("Sidecast test window not open")
 	}
-	session, err := controller.Start("native-smoke", token, source, false)
+	session, err := controller.Start("native-smoke", token, source, false, "h264")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,9 +151,18 @@ func TestHardwareH264OpenLive(t *testing.T) {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	encoder, err := openHardwareH264(1280, 720, 60, 12_000_000)
+	encoder, err := openHardwareH264(2560, 1440, 60, media.MaxVideoBitrate)
 	if err != nil {
 		t.Fatal(err)
+	}
+	t.Logf("1440p60 H.264 rate control: %s", encoder.rateControl)
+	if encoder.codecAPI != nil {
+		var quality variant.VARIANT
+		if err := encoder.codecAPI.GetValue(&codecQualityVsSpeed, &quality); err != nil {
+			t.Logf("H.264 quality/speed setting unavailable: %v", err)
+		} else if selected, ok := codecUint32Value(&quality); ok {
+			t.Logf("H.264 quality/speed selected: %d/100", selected)
+		}
 	}
 	encoder.Close()
 }
@@ -207,4 +219,123 @@ func TestHardwareH264EncodeLive(t *testing.T) {
 		t.Fatal("hardware encoder produced no H.264 frames")
 	}
 	t.Logf("hardware encoder produced %d frames", outputs)
+}
+
+// Opt-in stress probe for the 1440p60 configuration used by the native studio.
+func TestHardwareH264Encode1440p60Live(t *testing.T) {
+	if os.Getenv("SIDECAST_NATIVE_LIVE") != "1" {
+		t.Skip("set SIDECAST_NATIVE_LIVE=1")
+	}
+	duration := 3 * time.Second
+	if raw := os.Getenv("SIDECAST_NATIVE_SOAK_SECONDS"); raw != "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds < 3 || seconds > 180 {
+			t.Fatal("SIDECAST_NATIVE_SOAK_SECONDS must be between 3 and 180")
+		}
+		duration = time.Duration(seconds) * time.Second
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	const width, height = 2560, 1440
+	encoder, err := openHardwareH264(width, height, 60, media.MaxVideoBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	patterns := [2][]byte{make([]byte, width*height*3/2), make([]byte, width*height*3/2)}
+	for phase, frame := range patterns {
+		seed := uint32(phase + 1)
+		for i := 0; i < width*height; i++ {
+			seed ^= seed << 13
+			seed ^= seed >> 17
+			seed ^= seed << 5
+			frame[i] = byte(seed >> 24)
+		}
+		for i := width * height; i < len(frame); i++ {
+			frame[i] = 128
+		}
+	}
+	start := time.Now()
+	ticker := time.NewTicker(time.Second / 60)
+	defer ticker.Stop()
+	var outputs, bytes int
+	intervalStart := start
+	var intervalOutputs, intervalBytes int
+	for input := 0; time.Since(start) < duration; input++ {
+		<-ticker.C
+		frames, err := encoder.Poll(patterns[input%2], time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range frames {
+			outputs++
+			bytes += len(frame.Data)
+			intervalOutputs++
+			intervalBytes += len(frame.Data)
+		}
+		if elapsed := time.Since(intervalStart).Seconds(); elapsed >= 30 {
+			t.Logf("1440p60 after %s: %.1f FPS, %.1f Mbit/s encoded", time.Since(start).Round(time.Second), float64(intervalOutputs)/elapsed, float64(intervalBytes*8)/elapsed/1_000_000)
+			intervalStart = time.Now()
+			intervalOutputs, intervalBytes = 0, 0
+		}
+	}
+	if outputs == 0 {
+		t.Fatal("1440p60 hardware encoder produced no frames")
+	}
+	elapsed := time.Since(start).Seconds()
+	t.Logf("1440p60 %s: %d frames in %.1f s, %.1f FPS, %.1f Mbit/s encoded", encoder.rateControl, outputs, elapsed, float64(outputs)/elapsed, float64(bytes*8)/elapsed/1_000_000)
+}
+
+func TestHardwareH265Encode1440p60Live(t *testing.T) {
+	if os.Getenv("SIDECAST_HEVC_LIVE") != "1" {
+		t.Skip("set SIDECAST_HEVC_LIVE=1")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	const width, height = 2560, 1440
+	encoder, err := openHardwareH265(width, height, 60, media.MaxVideoBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	patterns := [2][]byte{make([]byte, width*height*3/2), make([]byte, width*height*3/2)}
+	for phase, frame := range patterns {
+		seed := uint32(phase + 1)
+		for i := 0; i < width*height; i++ {
+			seed ^= seed << 13
+			seed ^= seed >> 17
+			seed ^= seed << 5
+			frame[i] = byte(seed >> 24)
+		}
+		for i := width * height; i < len(frame); i++ {
+			frame[i] = 128
+		}
+	}
+	start := time.Now()
+	ticker := time.NewTicker(time.Second / 60)
+	defer ticker.Stop()
+	var outputs, bytes int
+	var payloader codecs.H265Payloader
+	for input := 0; time.Since(start) < 3*time.Second; input++ {
+		<-ticker.C
+		frames, err := encoder.Poll(patterns[input%2], time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, frame := range frames {
+			outputs++
+			bytes += len(frame.Data)
+			if outputs == 1 {
+				t.Logf("first H.265 output: %d bytes, prefix %x", len(frame.Data), frame.Data[:min(16, len(frame.Data))])
+				if len(payloader.Payload(1200, frame.Data)) == 0 {
+					t.Fatal("H.265 output cannot be packetized for WebRTC")
+				}
+			}
+		}
+	}
+	if outputs == 0 {
+		t.Fatal("1440p60 hardware encoder produced no H.265 frames")
+	}
+	elapsed := time.Since(start).Seconds()
+	t.Logf("1440p60 H.265 %s: %d frames in %.1f s, %.1f FPS, %.1f Mbit/s encoded", encoder.rateControl, outputs, elapsed, float64(outputs)/elapsed, float64(bytes*8)/elapsed/1_000_000)
 }

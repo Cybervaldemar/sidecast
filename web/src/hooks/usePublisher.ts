@@ -101,6 +101,7 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
           identity.token,
           settings.sourceId,
           settings.includeAudio,
+          config.experimentalHEVC ? settings.videoCodec : 'h264',
         );
         if (revision !== generation.current) {
           await native.Stop();

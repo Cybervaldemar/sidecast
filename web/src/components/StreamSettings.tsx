@@ -7,10 +7,12 @@ export function StreamSettings({
   value,
   onChange,
   disabled,
+  experimentalHEVC,
 }: {
   value: Settings;
   onChange: (value: Settings) => void;
   disabled: boolean;
+  experimentalHEVC: boolean;
 }) {
   const native = nativeCapture();
   const [sources, setSources] = useState<NativeSource[]>([]);
@@ -130,6 +132,36 @@ export function StreamSettings({
             </select>
           </>
         )}
+        {native && experimentalHEVC && (
+          <>
+            <div className="setting-label" id="video-codec-label">
+              Кодек видео
+            </div>
+            <div className="segmented" role="group" aria-labelledby="video-codec-label">
+              <button
+                type="button"
+                aria-pressed={value.videoCodec === 'h265'}
+                className={value.videoCodec === 'h265' ? 'selected' : ''}
+                onClick={() => onChange({ ...value, videoCodec: 'h265' })}
+              >
+                H.265 / HEVC
+              </button>
+              <button
+                type="button"
+                aria-pressed={value.videoCodec === 'h264'}
+                className={value.videoCodec === 'h264' ? 'selected' : ''}
+                onClick={() => onChange({ ...value, videoCodec: 'h264' })}
+              >
+                H.264
+              </button>
+            </div>
+            <p className="field-hint">
+              {value.videoCodec === 'h265'
+                ? 'Экспериментальный H.265: просмотр через Chrome или Edge 136+ при поддержке HEVC устройством. Firefox и Safari не воспроизводят H.265 через WebRTC. Если аппаратный кодировщик недоступен, выберите H.264.'
+                : 'H.264 поддерживается большинством браузеров для просмотра через WebRTC.'}
+            </p>
+          </>
+        )}
         <label className="setting-label audio-checkbox">
           <input
             type="checkbox"
@@ -178,12 +210,12 @@ export function StreamSettings({
         <details className="settings-help">
           <summary>О видео и звуке</summary>
           <p className="field-hint">
-            Разрешение — как у выбранного источника. Приложение стремится сохранить плавные 60 FPS и
-            передать больше кадров, если экран, кодировщик и сеть это позволяют. При перегрузке
-            частота кадров или разрешение могут снизиться.
+            Разрешение — как у выбранного источника. Захват настроен на 60 FPS. Фактическая частота
+            зависит от источника и нагрузки кодировщика. При перегрузке частота кадров или
+            разрешение могут снизиться.
           </p>
           <p className="field-hint">
-            Битрейт подбирается автоматически с верхней границей 40 Мбит/с. Для каждого зрителя
+            Битрейт подбирается автоматически с верхней границей 30 Мбит/с. Для каждого зрителя
             серверу нужен соответствующий запас исходящей скорости.
           </p>
           {!native && (

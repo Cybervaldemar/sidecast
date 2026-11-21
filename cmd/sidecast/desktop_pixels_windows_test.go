@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -36,5 +37,38 @@ func TestNativeFrameConvertsAndEncodes(t *testing.T) {
 	}
 	if len(encoded.Data) == 0 || !encoded.KeyFrame {
 		t.Fatal("first native frame did not encode as a keyframe")
+	}
+}
+
+func TestBGRAtoNV12ColorsAndStride(t *testing.T) {
+	const width, height, stride = 4, 2, 20
+	pixels := make([]byte, height*stride)
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			i := y*stride + x*4
+			if x < 2 {
+				pixels[i+2] = 255 // red
+			} else {
+				pixels[i] = 255 // blue
+			}
+		}
+	}
+	frame := screencapture.Frame{Pix: pixels, Width: width, Height: height, Stride: stride}
+	dst := make([]byte, width*height*3/2)
+	bgraToNV12(frame, dst, width, height)
+	want := []byte{82, 82, 41, 41, 82, 82, 41, 41, 91, 240, 240, 111}
+	if !bytes.Equal(dst, want) {
+		t.Fatalf("NV12 colors or stride: got %v, want %v", dst, want)
+	}
+}
+
+func BenchmarkBGRAtoNV121440p(b *testing.B) {
+	const width, height = 2560, 1440
+	frame := screencapture.Frame{Pix: make([]byte, width*height*4), Width: width, Height: height, Stride: width * 4}
+	dst := make([]byte, width*height*3/2)
+	b.SetBytes(int64(len(frame.Pix)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		bgraToNV12(frame, dst, width, height)
 	}
 }

@@ -210,13 +210,13 @@ try {
   await studio.getByRole('button',{name:'Начать трансляцию',exact:true}).click();
   await expect(studio.getByText('Вы в эфире',{exact:true})).toBeVisible({timeout:25000});
   expect(await studio.evaluate(() => window.__testCaptureOptions.at(-1))).toMatchObject({
-    audio:true,systemAudio:'include',windowAudio:'system',video:{frameRate:{ideal:240}},
+    audio:true,systemAudio:'include',windowAudio:'system',video:{frameRate:{ideal:60,max:60}},
   });
   expect(await studio.evaluate(() => window.__testCaptureOptions.at(-1))).not.toHaveProperty('monitorTypeSurfaces');
   await expect.poll(() => studio.evaluate(() => {
     const sender = window.__testPeers.at(-1)?.getSenders().find(value => value.track?.kind === 'video');
     return sender?.getParameters().encodings[0]?.maxBitrate;
-  })).toBe(40_000_000);
+  })).toBe(30_000_000);
   await expect.poll(() => viewer.locator('video').evaluate(video => video.videoWidth),{timeout:25000}).toBe(1920);
   await expect.poll(() => viewer.locator('video').evaluate(video => video.getVideoPlaybackQuality().totalVideoFrames),{timeout:10000}).toBeGreaterThan(10);
   const viewerVideo = viewer.locator('.watch-player video');

@@ -70,7 +70,7 @@ func (p *viewerPacer) feedbackTarget() (int, bool) {
 }
 
 func newViewerPacer(failed func()) *viewerPacer {
-	p := &viewerPacer{writers: map[uint32]interceptor.RTPWriter{}, audioStreams: map[uint32]bool{}, rate: 48_000_000, done: make(chan struct{}), failed: failed}
+	p := &viewerPacer{writers: map[uint32]interceptor.RTPWriter{}, audioStreams: map[uint32]bool{}, rate: MaxVideoBitrate * 6 / 5, done: make(chan struct{}), failed: failed}
 	go p.run()
 	return p
 }

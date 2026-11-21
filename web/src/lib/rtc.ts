@@ -45,9 +45,8 @@ export async function capture(settings: StreamSettings) {
 
   const windowAudio = settings.audioSource === 'window';
   const options = {
-    // Ask for the display's full refresh rate. The sender can lower its actual
-    // frame rate when capture, encoding, or the network cannot keep up.
-    video: { frameRate: { ideal: 240 }, displaySurface: 'window' },
+    // Keep the bitrate budget focused on 60 complete frames per second.
+    video: { frameRate: { ideal: 60, max: 60 }, displaySurface: 'window' },
     // Let Chrome start the audio source with its own defaults. Apply the
     // game-audio preferences to the track only after capture succeeds.
     audio: settings.includeAudio,
@@ -92,10 +91,17 @@ export async function tune(pc: RTCPeerConnection, settings: StreamSettings, vide
   }
 }
 
+export interface VideoStatsSample {
+  bytes: number;
+  timestamp: number;
+  packetsLost?: number;
+  packetsReceived?: number;
+}
+
 export async function stats(
   pc: RTCPeerConnection,
   outbound: boolean,
-  last: Map<string, { bytes: number; timestamp: number }>,
+  last: Map<string, VideoStatsSample>,
 ): Promise<StreamStats> {
   const report = await pc.getStats();
   const result: StreamStats = {};
@@ -121,7 +127,29 @@ export async function stats(
         ((bytes - prev.bytes) * 8) / (item.timestamp - prev.timestamp) / 1000,
       );
 
-    last.set(item.id, { bytes, timestamp: item.timestamp });
+    if (!outbound) {
+      if (
+        prev &&
+        Number.isFinite(item.packetsLost) &&
+        Number.isFinite(item.packetsReceived) &&
+        prev.packetsLost != null &&
+        prev.packetsReceived != null
+      ) {
+        const lost = Math.max(0, item.packetsLost - prev.packetsLost);
+        const received = Math.max(0, item.packetsReceived - prev.packetsReceived);
+
+        result.lossPercent = (lost * 100) / Math.max(1, lost + received);
+      }
+
+      result.freezeCount = item.freezeCount;
+    }
+
+    last.set(item.id, {
+      bytes,
+      timestamp: item.timestamp,
+      packetsLost: outbound ? undefined : item.packetsLost,
+      packetsReceived: outbound ? undefined : item.packetsReceived,
+    });
     result.fps = item.framesPerSecond;
     result.width = item.frameWidth;
     result.height = item.frameHeight;

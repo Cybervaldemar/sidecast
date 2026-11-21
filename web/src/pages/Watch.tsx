@@ -7,7 +7,18 @@ import type { ServerConfig } from '../types';
 
 export function Watch({ nickname, config }: { nickname: string; config: ServerConfig | null }) {
   const { status, reachable } = useChannelStatus(nickname);
-  const viewer = useViewer(nickname, status?.sessionId ?? '', !!status?.live, config);
+  const hevcUnsupported =
+    status?.codec?.toLowerCase() === 'video/h265' &&
+    (typeof RTCRtpReceiver === 'undefined' ||
+      !RTCRtpReceiver.getCapabilities('video')?.codecs.some(
+        (codec) => codec.mimeType.toLowerCase() === 'video/h265',
+      ));
+  const viewer = useViewer(
+    nickname,
+    status?.sessionId ?? '',
+    !!status?.live && !hevcUnsupported,
+    config,
+  );
   const stats = usePeerStats(viewer.pc, false);
 
   return (
@@ -20,20 +31,28 @@ export function Watch({ nickname, config }: { nickname: string; config: ServerCo
           <VideoStage
             stream={viewer.stream}
             waiting={!status?.live}
-            connectionError={viewer.error}
+            connectionError={
+              hevcUnsupported
+                ? 'Этот браузер не предлагает H.265 для WebRTC. Откройте эфир в Chrome или Edge 136+ на устройстве с поддержкой HEVC.'
+                : viewer.error
+            }
             title={
               !reachable
                 ? 'Восстанавливаем связь с сервером'
-                : status?.live
-                  ? 'Подключаемся к эфиру'
-                  : `${nickname} сейчас не в эфире`
+                : hevcUnsupported
+                  ? 'Для этого эфира нужен H.265'
+                  : status?.live
+                    ? 'Подключаемся к эфиру'
+                    : `${nickname} сейчас не в эфире`
             }
             subtitle={
               !reachable
                 ? 'Оставьте страницу открытой — попробуем снова.'
-                : status?.live
-                  ? 'Подготавливаем видео и звук…'
-                  : 'Трансляция появится здесь, как только начнётся.'
+                : hevcUnsupported
+                  ? 'Попросите ведущего выбрать H.264 в студии для просмотра в этом браузере.'
+                  : status?.live
+                    ? 'Подготавливаем видео и звук…'
+                    : 'Трансляция появится здесь, как только начнётся.'
             }
           />
         </section>
@@ -43,6 +62,9 @@ export function Watch({ nickname, config }: { nickname: string; config: ServerCo
             <div className="watch-details">
               {!!stats.height && <span>{stats.height}p</span>}
               {!!stats.fps && <span>{Math.round(stats.fps)} FPS</span>}
+              {stats.bitrate != null && <span>{stats.bitrate.toFixed(1)} Мбит/с</span>}
+              {stats.lossPercent != null && <span>Потери {stats.lossPercent.toFixed(1)}%</span>}
+              {!!stats.freezeCount && <span>Паузы {stats.freezeCount}</span>}
             </div>
           )}
         </div>

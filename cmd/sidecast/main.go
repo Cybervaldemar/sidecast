@@ -102,7 +102,7 @@ func run() error {
 	secure := *tlsCert != ""
 	localURL := desktop.LocalURL(listener.Addr().String(), secure)
 	studio := localURL + "/studio"
-	app := httpapi.New(store, hub, httpapi.Config{PublicURL: *publicURL, LocalURL: localURL, ICEServers: iceServers, MaxViewers: *maxViewers}, web.Assets())
+	app := httpapi.New(store, hub, httpapi.Config{PublicURL: *publicURL, LocalURL: localURL, ICEServers: iceServers, MaxViewers: *maxViewers, ExperimentalHEVC: experimentalHEVC}, web.Assets())
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	updater := update.New(cancel)

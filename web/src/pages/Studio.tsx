@@ -22,6 +22,7 @@ export function Studio({
   const [identity, setIdentity] = useState(loadIdentity);
   const [saveError, setSaveError] = useState('');
   const [settings, setSettings] = useState<Settings>({
+    videoCodec: 'h265',
     videoPriority: 'motion',
     audioSource: 'system',
     sourceId: '',
@@ -182,7 +183,12 @@ export function Studio({
                         ? 'Видео и звук передаются'
                         : 'Видео передаётся · аудиодорожка отсутствует'}
                       {publisher.nativeStatus?.codec &&
-                        ` · ${publisher.nativeStatus.codec === 'video/H264' ? 'аппаратный H.264' : 'VP8'}`}
+                        ` · ${publisher.nativeStatus.codec === 'video/H265' ? 'аппаратный H.265' : publisher.nativeStatus.codec === 'video/H264' ? 'аппаратный H.264' : 'VP8'}`}
+                      {publisher.nativeStatus &&
+                        publisher.nativeStatus.targetBitrate > 0 &&
+                        ` · цель ${(publisher.nativeStatus.targetBitrate / 1_000_000).toFixed(1)} Мбит/с`}
+                      {publisher.nativeStatus?.rateControl &&
+                        ` · ${publisher.nativeStatus.rateControl}`}
                     </p>
                   )}
                 </div>
@@ -216,7 +222,12 @@ export function Studio({
                 disabled={!config || busy || updating}
               />
             )}
-            <StreamSettings value={settings} onChange={setSettings} disabled={busy || updating} />
+            <StreamSettings
+              value={settings}
+              onChange={setSettings}
+              disabled={busy || updating}
+              experimentalHEVC={!!config?.experimentalHEVC}
+            />
             {identity && (
               <ChannelCard
                 identity={identity}

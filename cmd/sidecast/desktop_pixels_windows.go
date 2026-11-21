@@ -43,26 +43,27 @@ func bgraToI420(frame screencapture.Frame, dst *govpx.Image) {
 // bgraToNV12 converts the captured pixels to the format accepted by Windows
 // hardware H.264 encoders. Y is followed by interleaved U/V chroma samples.
 func bgraToNV12(frame screencapture.Frame, dst []byte, width, height int) {
-	uv := width * height
 	for y := 0; y < height; y += 2 {
+		top := frame.Pix[y*frame.Stride : y*frame.Stride+width*4]
+		bottom := frame.Pix[(y+1)*frame.Stride : (y+1)*frame.Stride+width*4]
+		yTop := dst[y*width : (y+1)*width]
+		yBottom := dst[(y+1)*width : (y+2)*width]
+		uv := dst[width*height+(y/2)*width : width*height+(y/2+1)*width]
 		for x := 0; x < width; x += 2 {
-			var red, green, blue int
-			for dy := 0; dy < 2; dy++ {
-				for dx := 0; dx < 2; dx++ {
-					offset := (y+dy)*frame.Stride + (x+dx)*4
-					b, g, r := int(frame.Pix[offset]), int(frame.Pix[offset+1]), int(frame.Pix[offset+2])
-					dst[(y+dy)*width+x+dx] = byte(clampColor((66*r+129*g+25*b+128)/256 + 16))
-					red += r
-					green += g
-					blue += b
-				}
-			}
-			red /= 4
-			green /= 4
-			blue /= 4
-			chroma := uv + (y/2)*width + x
-			dst[chroma] = byte(clampColor((-38*red-74*green+112*blue+128)/256 + 128))
-			dst[chroma+1] = byte(clampColor((112*red-94*green-18*blue+128)/256 + 128))
+			i := x * 4
+			b0, g0, r0 := int(top[i]), int(top[i+1]), int(top[i+2])
+			b1, g1, r1 := int(top[i+4]), int(top[i+5]), int(top[i+6])
+			b2, g2, r2 := int(bottom[i]), int(bottom[i+1]), int(bottom[i+2])
+			b3, g3, r3 := int(bottom[i+4]), int(bottom[i+5]), int(bottom[i+6])
+			yTop[x] = byte(clampColor((66*r0+129*g0+25*b0+128)/256 + 16))
+			yTop[x+1] = byte(clampColor((66*r1+129*g1+25*b1+128)/256 + 16))
+			yBottom[x] = byte(clampColor((66*r2+129*g2+25*b2+128)/256 + 16))
+			yBottom[x+1] = byte(clampColor((66*r3+129*g3+25*b3+128)/256 + 16))
+			red := (r0 + r1 + r2 + r3) / 4
+			green := (g0 + g1 + g2 + g3) / 4
+			blue := (b0 + b1 + b2 + b3) / 4
+			uv[x] = byte(clampColor((-38*red-74*green+112*blue+128)/256 + 128))
+			uv[x+1] = byte(clampColor((112*red-94*green-18*blue+128)/256 + 128))
 		}
 	}
 }

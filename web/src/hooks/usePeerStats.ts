@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { stats } from '../lib/rtc';
 import type { StreamStats } from '../types';
+import type { VideoStatsSample } from '../lib/rtc';
 
 export function usePeerStats(pc: RTCPeerConnection | null, outbound: boolean) {
   const [value, setValue] = useState<StreamStats>({});
@@ -11,7 +12,7 @@ export function usePeerStats(pc: RTCPeerConnection | null, outbound: boolean) {
     if (!pc) return;
 
     let active = true;
-    const last = new Map<string, { bytes: number; timestamp: number }>();
+    const last = new Map<string, VideoStatsSample>();
     const timer = setInterval(() => {
       void stats(pc, outbound, last)
         .then((next) => {

@@ -9,6 +9,7 @@ export interface ServerConfig {
   iceServers: RTCIceServer[];
   maxViewers: number;
   maxVideoBitrate: number;
+  experimentalHEVC: boolean;
   addresses: string[];
 }
 
@@ -18,9 +19,11 @@ export interface ChannelStatus {
   live: boolean;
   viewers: number;
   sessionId: string;
+  codec?: string;
 }
 
 export interface StreamSettings {
+  videoCodec: 'h265' | 'h264';
   videoPriority: 'resolution' | 'motion';
   audioSource: 'window' | 'system';
   sourceId: string;
@@ -36,6 +39,8 @@ export interface Negotiation {
 export interface StreamStats {
   fps?: number;
   bitrate?: number;
+  lossPercent?: number;
+  freezeCount?: number;
   width?: number;
   height?: number;
   rtt?: number;

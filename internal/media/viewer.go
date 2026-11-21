@@ -23,7 +23,7 @@ func newViewerPeer(settings webrtc.SettingEngine, config webrtc.Configuration) (
 	registry := &interceptor.Registry{}
 	controller, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
 		estimator, err := gcc.NewSendSideBWE(
-			gcc.SendSideBWEInitialBitrate(40_000_000),
+			gcc.SendSideBWEInitialBitrate(MaxVideoBitrate),
 			gcc.SendSideBWEMinBitrate(100_000),
 			gcc.SendSideBWEMaxBitrate(viewerMaxTransportBitrate),
 			gcc.SendSideBWEPacer(pacer),

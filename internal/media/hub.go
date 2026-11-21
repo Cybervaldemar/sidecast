@@ -17,7 +17,7 @@ var ErrOffline = errors.New("stream_offline")
 var ErrBusy = errors.New("stream_busy")
 var ErrFull = errors.New("viewer_limit")
 
-const MaxVideoBitrate = 40_000_000
+const MaxVideoBitrate = 30_000_000
 
 type Session struct {
 	ID             string
@@ -29,12 +29,14 @@ type Session struct {
 	viewerPacers   map[string]*viewerPacer
 	keyframes      *keyframeRequester
 	nativeKeyframe func()
+	videoCodec     string
 }
 
 type Status struct {
 	Live      bool   `json:"live"`
 	Viewers   int    `json:"viewers"`
 	SessionID string `json:"sessionId"`
+	Codec     string `json:"codec,omitempty"`
 }
 
 type Hub struct {
@@ -69,7 +71,7 @@ func (h *Hub) Status(nick string) Status {
 		return Status{}
 	}
 	ready := s.tracks[webrtc.RTPCodecTypeVideo] != nil && (!s.audio || s.tracks[webrtc.RTPCodecTypeAudio] != nil)
-	return Status{Live: ready, Viewers: len(s.viewers), SessionID: s.ID}
+	return Status{Live: ready, Viewers: len(s.viewers), SessionID: s.ID, Codec: s.videoCodec}
 }
 
 func (h *Hub) Stop(nick, id string) {
@@ -189,6 +191,7 @@ func (h *Hub) Publish(ctx context.Context, nick, id string, audio bool, offer we
 		s.tracks[remote.Kind()] = local
 		if remote.Kind() == webrtc.RTPCodecTypeVideo {
 			s.videoSSRC = uint32(remote.SSRC())
+			s.videoCodec = remote.Codec().MimeType
 		}
 		h.mu.Unlock()
 		for {
@@ -239,6 +242,7 @@ type NativePublisher struct {
 	videoBase          time.Time
 	videoPayloader     codecs.VP8Payloader
 	h264Payloader      codecs.H264Payloader
+	h265Payloader      codecs.H265Payloader
 	codec              string
 }
 
@@ -248,6 +252,9 @@ func (h *Hub) PublishNative(nick, id string, audio bool, keyframe func(), codec 
 	if len(codec) != 0 && codec[0] == webrtc.MimeTypeH264 {
 		videoCodec = webrtc.MimeTypeH264
 		capability = webrtc.RTPCodecCapability{MimeType: videoCodec, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"}
+	} else if len(codec) != 0 && codec[0] == webrtc.MimeTypeH265 {
+		videoCodec = webrtc.MimeTypeH265
+		capability = webrtc.RTPCodecCapability{MimeType: videoCodec, ClockRate: 90000}
 	}
 	video, err := webrtc.NewTrackLocalStaticRTP(capability, "video", id)
 	if err != nil {
@@ -260,7 +267,7 @@ func (h *Hub) PublishNative(nick, id string, audio bool, keyframe func(), codec 
 			return nil, err
 		}
 	}
-	s := &Session{ID: id, audio: audio, tracks: map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP{webrtc.RTPCodecTypeVideo: video}, viewers: map[string]*webrtc.PeerConnection{}, viewerPacers: map[string]*viewerPacer{}, nativeKeyframe: keyframe}
+	s := &Session{ID: id, audio: audio, tracks: map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP{webrtc.RTPCodecTypeVideo: video}, viewers: map[string]*webrtc.PeerConnection{}, viewerPacers: map[string]*viewerPacer{}, nativeKeyframe: keyframe, videoCodec: videoCodec}
 	if audioTrack != nil {
 		s.tracks[webrtc.RTPCodecTypeAudio] = audioTrack
 	}
@@ -292,15 +299,18 @@ func (p *NativePublisher) WriteVideo(encoded []byte, at time.Time) error {
 	var parts [][]byte
 	if p.codec == webrtc.MimeTypeH264 {
 		parts = p.h264Payloader.Payload(1200, encoded)
+	} else if p.codec == webrtc.MimeTypeH265 {
+		parts = p.h265Payloader.Payload(1200, encoded)
 	} else {
 		parts = p.videoPayloader.Payload(1200, encoded)
 	}
 	for i, part := range parts {
 		packet := &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: p.videoSeq, Timestamp: ts, SSRC: 1, Marker: i == len(parts)-1}, Payload: part}
 		p.videoSeq++
-		if err := p.video.WriteRTP(packet); err != nil {
-			return err
-		}
+		// A failed viewer transport is closed and removed independently. Pion still
+		// forwards this packet to the other viewers, so its per-viewer write error
+		// must not stop the source stream.
+		_ = p.video.WriteRTP(packet)
 	}
 	return nil
 }
@@ -312,7 +322,8 @@ func (p *NativePublisher) WriteAudio(encoded []byte) error {
 	packet := &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: p.audioSeq, Timestamp: p.audioTimestamp, SSRC: 2}, Payload: encoded}
 	p.audioSeq++
 	p.audioTimestamp += 960
-	return p.audio.WriteRTP(packet)
+	_ = p.audio.WriteRTP(packet)
+	return nil
 }
 
 func (h *Hub) Leave(nick, streamID, viewerID string) {

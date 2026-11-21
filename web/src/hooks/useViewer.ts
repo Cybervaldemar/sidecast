@@ -68,7 +68,7 @@ export function useViewer(
         try {
           if ('jitterBufferTarget' in event.receiver)
             (event.receiver as RTCRtpReceiver & { jitterBufferTarget: number }).jitterBufferTarget =
-              120;
+              250;
         } catch {
           /* Optional browser hint. */
         }

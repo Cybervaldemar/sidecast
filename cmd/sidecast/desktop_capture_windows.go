@@ -29,31 +29,49 @@ type captureSource struct {
 }
 
 type captureStatus struct {
-	SessionID string  `json:"sessionId"`
-	FPS       float64 `json:"fps"`
-	Width     int     `json:"width"`
-	Height    int     `json:"height"`
-	Bitrate   int     `json:"bitrate"`
-	Audio     bool    `json:"audio"`
-	Codec     string  `json:"codec"`
-	Error     string  `json:"error"`
+	SessionID     string  `json:"sessionId"`
+	FPS           float64 `json:"fps"`
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	Bitrate       int     `json:"bitrate"`
+	TargetBitrate int     `json:"targetBitrate"`
+	Audio         bool    `json:"audio"`
+	Codec         string  `json:"codec"`
+	RateControl   string  `json:"rateControl"`
+	Error         string  `json:"error"`
+}
+
+const desktopVideoFPS = 60
+
+type captureEncoderReady struct {
+	codec, rateControl string
+	err                error
 }
 
 type captureSession struct {
-	nick, id      string
-	cancel        context.CancelFunc
-	done          chan struct{}
-	audioDone     chan struct{}
-	stream        *screencapture.Stream
-	publisher     *media.NativePublisher
-	keyframe      atomic.Bool
-	audioError    atomic.Value
-	frames        atomic.Uint64
-	bytes         atomic.Uint64
-	started       time.Time
-	width, height int
-	audio         bool
-	codec         string
+	nick, id       string
+	cancel         context.CancelFunc
+	done           chan struct{}
+	audioDone      chan struct{}
+	stream         *screencapture.Stream
+	publisher      *media.NativePublisher
+	keyframe       atomic.Bool
+	audioError     atomic.Value
+	frames         atomic.Uint64
+	bytes          atomic.Uint64
+	targetBitrate  atomic.Int64
+	statsMu        sync.Mutex
+	statsAt        time.Time
+	statsFrames    uint64
+	statsBytes     uint64
+	statsFPS       float64
+	statsBitrate   int
+	started        time.Time
+	width, height  int
+	audio          bool
+	codec          string
+	rateControl    string
+	requestedCodec string
 }
 
 type CaptureController struct {
@@ -102,7 +120,10 @@ func (c *CaptureController) Sources() ([]captureSource, error) {
 	return result, nil
 }
 
-func (c *CaptureController) Start(nick, token, sourceID string, audio bool) (string, error) {
+func (c *CaptureController) Start(nick, token, sourceID string, audio bool, codec string) (string, error) {
+	if codec != "h264" && !(experimentalHEVC && codec == "h265") {
+		return "", errors.New("Неподдерживаемый видеокодек")
+	}
 	if !c.store.Owns(nick, token) {
 		return "", errors.New("Нет доступа к каналу")
 	}
@@ -127,13 +148,21 @@ func (c *CaptureController) Start(nick, token, sourceID string, audio bool) (str
 		cancel()
 		return "", errors.New("Источник не возвращает кадры")
 	}
-	s := &captureSession{nick: nick, id: channels.Token(), cancel: cancel, done: make(chan struct{}), audioDone: make(chan struct{}), stream: stream, started: time.Now(), width: width, height: height, audio: audio}
-	ready := make(chan string, 1)
+	s := &captureSession{nick: nick, id: channels.Token(), cancel: cancel, done: make(chan struct{}), audioDone: make(chan struct{}), stream: stream, started: time.Now(), width: width, height: height, audio: audio, requestedCodec: codec}
+	s.targetBitrate.Store(media.MaxVideoBitrate)
+	s.statsAt = s.started
+	ready := make(chan captureEncoderReady, 1)
 	proceed := make(chan struct{})
 	go c.runVideo(ctx, s, ready, proceed)
-	codec := <-ready
-	s.codec = codec
-	publisher, err := c.hub.PublishNative(nick, s.id, audio, func() { s.keyframe.Store(true) }, codec)
+	encoder := <-ready
+	if encoder.err != nil {
+		cancel()
+		<-s.done
+		return "", encoder.err
+	}
+	s.codec = encoder.codec
+	s.rateControl = encoder.rateControl
+	publisher, err := c.hub.PublishNative(nick, s.id, audio, func() { s.keyframe.Store(true) }, encoder.codec)
 	if err != nil {
 		cancel()
 		return "", err
@@ -174,7 +203,7 @@ func openCapture(ctx context.Context, sourceID string) (*screencapture.Stream, e
 	if err != nil {
 		return nil, errors.New("Недопустимый источник")
 	}
-	opt := screencapture.Options{FPS: 240, QueueDepth: 3}
+	opt := screencapture.Options{FPS: desktopVideoFPS, QueueDepth: 3}
 	switch kind {
 	case "display":
 		displays, err := screencapture.Displays(ctx)
@@ -200,26 +229,32 @@ func openCapture(ctx context.Context, sourceID string) (*screencapture.Stream, e
 	return nil, screencapture.ErrNotFound
 }
 
-func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, ready chan<- string, proceed <-chan struct{}) {
+func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, ready chan<- captureEncoderReady, proceed <-chan struct{}) {
 	defer close(s.done)
 	defer s.stream.Close()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var hardware *hardwareH264Encoder
 	var hardwareErr error
-	for _, fps := range []int{240, 160, 120, 60} {
-		hardware, hardwareErr = openHardwareH264(s.width, s.height, fps, media.MaxVideoBitrate)
-		if hardwareErr == nil {
-			break
-		}
-	}
 	codec := webrtc.MimeTypeH264
+	if s.requestedCodec == "h265" {
+		hardware, hardwareErr = openHardwareH265(s.width, s.height, desktopVideoFPS, media.MaxVideoBitrate)
+		if hardwareErr != nil {
+			ready <- captureEncoderReady{err: fmt.Errorf("Аппаратный H.265 недоступен: %w. Выберите H.264 в студии", hardwareErr)}
+			return
+		}
+		codec = webrtc.MimeTypeH265
+	} else {
+		hardware, hardwareErr = openHardwareH264(s.width, s.height, desktopVideoFPS, media.MaxVideoBitrate)
+	}
+	rateControl := "CBR"
 	if hardwareErr != nil {
 		codec = webrtc.MimeTypeVP8
 	} else {
 		defer hardware.Close()
+		rateControl = hardware.rateControl
 	}
-	ready <- codec
+	ready <- captureEncoderReady{codec: codec, rateControl: rateControl}
 	select {
 	case <-proceed:
 	case <-ctx.Done():
@@ -251,7 +286,7 @@ func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, rea
 }
 
 func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSession) error {
-	encoder, err := govpx.NewVP8Encoder(govpx.EncoderOptions{Width: s.width, Height: s.height, FPS: 240, TimebaseNum: 1, TimebaseDen: 1_000_000, Threads: 1, RateControlMode: govpx.RateControlCBR, TargetBitrateKbps: media.MaxVideoBitrate / 1000, MaxBitrateKbps: media.MaxVideoBitrate / 1000, Deadline: govpx.DeadlineRealtime, CpuUsed: 8, KeyFrameInterval: 240, ErrorResilient: true, ScreenContentMode: 1})
+	encoder, err := govpx.NewVP8Encoder(govpx.EncoderOptions{Width: s.width, Height: s.height, FPS: desktopVideoFPS, TimebaseNum: 1, TimebaseDen: 1_000_000, Threads: 1, RateControlMode: govpx.RateControlCBR, TargetBitrateKbps: media.MaxVideoBitrate / 1000, MaxBitrateKbps: media.MaxVideoBitrate / 1000, Deadline: govpx.DeadlineRealtime, CpuUsed: 8, KeyFrameInterval: desktopVideoFPS, ErrorResilient: true, ScreenContentMode: 1})
 	if err != nil {
 		return fmt.Errorf("Кодировщик VP8: %w", err)
 	}
@@ -288,6 +323,7 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 			if target, err := c.hub.TargetBitrate(s.nick, s.id); err == nil && target != currentTarget {
 				if err := encoder.SetBitrateKbps(target / 1000); err == nil {
 					currentTarget = target
+					s.targetBitrate.Store(int64(target))
 				}
 			}
 			lastTarget = time.Now()
@@ -296,7 +332,7 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 		pts := uint64(frame.At.Sub(first).Microseconds())
 		duration := uint64(max(1, frame.At.Sub(previous).Microseconds()))
 		if frame.At.Equal(first) {
-			duration = 1_000_000 / 60
+			duration = 1_000_000 / desktopVideoFPS
 		}
 		previous = frame.At
 		var flags govpx.EncodeFlags
@@ -349,6 +385,7 @@ func (c *CaptureController) runHardwareVideo(ctx context.Context, s *captureSess
 			if target, err := c.hub.TargetBitrate(s.nick, s.id); err == nil && target != currentTarget {
 				if encoder.SetBitrate(target) == nil {
 					currentTarget = target
+					s.targetBitrate.Store(int64(target))
 				}
 			}
 			lastTarget = time.Now()
@@ -391,9 +428,18 @@ func (c *CaptureController) Status() captureStatus {
 	if s == nil {
 		return captureStatus{Error: lastError}
 	}
-	seconds := time.Since(s.started).Seconds()
-	if seconds < 1 {
-		seconds = 1
+	s.statsMu.Lock()
+	now := time.Now()
+	if elapsed := now.Sub(s.statsAt).Seconds(); elapsed >= 0.5 {
+		frames := s.frames.Load()
+		bytes := s.bytes.Load()
+		s.statsFPS = float64(frames-s.statsFrames) / elapsed
+		s.statsBitrate = int(float64(bytes-s.statsBytes) * 8 / elapsed)
+		s.statsFrames = frames
+		s.statsBytes = bytes
+		s.statsAt = now
 	}
-	return captureStatus{SessionID: s.id, FPS: float64(s.frames.Load()) / seconds, Width: s.width, Height: s.height, Bitrate: int(float64(s.bytes.Load()) * 8 / seconds), Audio: s.audio, Codec: s.codec}
+	fps, bitrate := s.statsFPS, s.statsBitrate
+	s.statsMu.Unlock()
+	return captureStatus{SessionID: s.id, FPS: fps, Width: s.width, Height: s.height, Bitrate: bitrate, TargetBitrate: int(s.targetBitrate.Load()), Audio: s.audio, Codec: s.codec, RateControl: s.rateControl}
 }

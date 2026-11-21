@@ -17,12 +17,13 @@ import (
 )
 
 type Config struct {
-	PublicURL       string             `json:"publicUrl"`
-	LocalURL        string             `json:"localUrl"`
-	ICEServers      []webrtc.ICEServer `json:"iceServers"`
-	MaxViewers      int                `json:"maxViewers"`
-	MaxVideoBitrate int                `json:"maxVideoBitrate"`
-	Addresses       []string           `json:"addresses"`
+	PublicURL        string             `json:"publicUrl"`
+	LocalURL         string             `json:"localUrl"`
+	ICEServers       []webrtc.ICEServer `json:"iceServers"`
+	MaxViewers       int                `json:"maxViewers"`
+	MaxVideoBitrate  int                `json:"maxVideoBitrate"`
+	ExperimentalHEVC bool               `json:"experimentalHEVC"`
+	Addresses        []string           `json:"addresses"`
 }
 
 type Server struct {

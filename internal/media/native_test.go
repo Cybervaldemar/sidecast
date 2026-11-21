@@ -117,3 +117,55 @@ func TestNativeH264ReachesViewer(t *testing.T) {
 	}
 	t.Fatal("viewer did not receive H.264 RTP")
 }
+
+func TestNativeH265ReachesViewer(t *testing.T) {
+	api := webrtc.NewAPI()
+	hub := New(api, webrtc.Configuration{}, 2)
+	defer hub.Close()
+	publisher, err := hub.PublishNative("h265", "session", false, nil, webrtc.MimeTypeH265)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publisher.Close()
+	if got := hub.Status("h265").Codec; got != webrtc.MimeTypeH265 {
+		t.Fatalf("channel reports codec %s", got)
+	}
+	viewer, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viewer.Close()
+	if _, err := viewer.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	received := make(chan string, 1)
+	viewer.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if _, _, err := remote.ReadRTP(); err == nil {
+			received <- remote.Codec().MimeType
+		}
+	})
+	answer, _, err := hub.Subscribe(context.Background(), "h265", "viewer", testOffer(t, viewer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := viewer.SetRemoteDescription(*answer); err != nil {
+		t.Fatal(err)
+	}
+	// One Annex B IDR NAL unit exercises HEVC packetization and negotiation.
+	frame := []byte{0, 0, 0, 1, 0x26, 0x01, 0x80, 0x80, 0x80}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := publisher.WriteVideo(frame, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case codec := <-received:
+			if codec != webrtc.MimeTypeH265 {
+				t.Fatalf("viewer got %s", codec)
+			}
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Fatal("viewer did not receive H.265 RTP")
+}
