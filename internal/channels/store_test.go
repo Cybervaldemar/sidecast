@@ -78,3 +78,21 @@ func TestInvalidNicknamesAndFailedPersistence(t *testing.T) {
 		t.Fatal("failed claim reserved nickname")
 	}
 }
+
+func TestDirectoryLockPreventsSecondInstance(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := LockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if _, err := LockDir(dir); err != ErrLocked {
+		t.Fatalf("second lock succeeded: %v", err)
+	}
+	unlock()
+	unlockAgain, err := LockDir(dir)
+	if err != nil {
+		t.Fatalf("relock after unlock failed: %v", err)
+	}
+	unlockAgain()
+}

@@ -10,6 +10,7 @@ interface Active {
   stream: MediaStream;
   session?: string;
   identity: Identity;
+  eventsAbort?: AbortController;
   targetTimer?: number;
   targetBusy?: boolean;
   videoBitrate?: number;
@@ -32,7 +33,26 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
   const [error, setError] = useState('');
   const [nativeSession, setNativeSession] = useState('');
   const [nativeStatus, setNativeStatus] = useState<NativeStatus | null>(null);
-  const viewer = useViewer(identity?.nickname ?? '', nativeSession, !!nativeSession, config);
+  const [previewEnabled, setPreviewEnabled] = useState(true);
+  const [windowVisible, setWindowVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  );
+
+  useEffect(() => {
+    const onVisibility = () => setWindowVisible(document.visibilityState !== 'hidden');
+
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  const native = !!nativeCapture();
+  const nativePreviewLive = native && !!nativeSession && previewEnabled && windowVisible;
+  const viewer = useViewer(identity?.nickname ?? '', nativeSession, nativePreviewLive, config, {
+    preview: true,
+    secret: identity?.token,
+    latencyMode: 'lan',
+  });
 
   const stop = useCallback(() => {
     generation.current++;
@@ -50,6 +70,7 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
     }
 
     if (current) {
+      current.eventsAbort?.abort();
       window.clearInterval(current.targetTimer);
       current.pc.close();
       current.stream.getTracks().forEach((track) => track.stop());
@@ -93,23 +114,26 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
     let current: Active | null = null;
 
     try {
-      const native = nativeCapture();
-      if (native) {
+      const desktopCapture = nativeCapture();
+      if (desktopCapture) {
         if (!settings.sourceId) throw new Error('Выберите монитор или окно для трансляции.');
-        const session = await native.Start(
+        const audioMode = settings.sourceId.startsWith('window:') ? settings.audioSource : 'system';
+        const session = await desktopCapture.Start(
           identity.nickname,
           identity.token,
           settings.sourceId,
           settings.includeAudio,
+          audioMode,
           config.experimentalHEVC ? settings.videoCodec : 'h264',
           settings.videoBitrate * 1_000_000,
         );
         if (revision !== generation.current) {
-          await native.Stop();
+          await desktopCapture.Stop();
+
           return;
         }
         const refresh = async () => {
-          const status = await native.Status();
+          const status = await desktopCapture.Status();
           if (revision !== generation.current) return;
           if (status.sessionId !== session) {
             stop();
@@ -123,6 +147,7 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
         setNativeSession(session);
         setPhase('live');
         void refresh().catch(() => {});
+
         return;
       }
       const media = await capture(settings);
@@ -154,7 +179,24 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
         }
       };
 
-      const description = await offer(peer);
+      const pendingCandidates: RTCIceCandidateInit[] = [];
+      const sendCandidate = (candidate: RTCIceCandidateInit) => {
+        if (active.current !== current) return;
+
+        if (!current?.session) {
+          pendingCandidates.push(candidate);
+
+          return;
+        }
+
+        void api(
+          `${channelPath(identity.nickname)}/publish/${current.session}/candidates`,
+          { method: 'POST', body: JSON.stringify(candidate) },
+          identity.token,
+        ).catch(() => {});
+      };
+
+      const description = await offer(peer, sendCandidate);
 
       if (revision !== generation.current) return;
 
@@ -184,10 +226,26 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
       }
 
       await peer.setRemoteDescription(result.description);
+      for (const candidate of pendingCandidates.splice(0)) sendCandidate(candidate);
+
       const publishing = current;
       if (!publishing) return;
       publishing.videoBitrate = settings.videoBitrate * 1_000_000;
       await tune(peer, settings, publishing.videoBitrate);
+
+      const applyBitrate = async (bitrate: number) => {
+        if (active.current !== publishing || !Number.isFinite(bitrate) || bitrate < 500_000) return;
+
+        const capped = Math.min(bitrate, settings.videoBitrate * 1_000_000);
+        if (
+          Math.abs(capped - (publishing.videoBitrate ?? 0)) <
+          (publishing.videoBitrate ?? 0) * 0.1
+        )
+          return;
+
+        await tune(peer, settings, capped);
+        publishing.videoBitrate = capped;
+      };
 
       const refreshTarget = async () => {
         if (active.current !== publishing || !publishing.session || publishing.targetBusy) return;
@@ -199,24 +257,53 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
             { signal: AbortSignal.timeout(3000) },
             identity.token,
           );
-          if (active.current !== publishing || !Number.isFinite(bitrate) || bitrate < 500_000)
-            return;
-          const capped = Math.min(bitrate, settings.videoBitrate * 1_000_000);
-          if (
-            Math.abs(capped - (publishing.videoBitrate ?? 0)) <
-            (publishing.videoBitrate ?? 0) * 0.1
-          )
-            return;
-
-          await tune(peer, settings, capped);
-          publishing.videoBitrate = capped;
+          await applyBitrate(bitrate);
         } catch {
           // The sender's own WebRTC congestion control remains active.
         } finally {
           publishing.targetBusy = false;
         }
       };
-      publishing.targetTimer = window.setInterval(() => void refreshTarget(), 3000);
+
+      const watchTargetStream = async () => {
+        if (!publishing.session) return;
+        const eventsAbort = new AbortController();
+        publishing.eventsAbort = eventsAbort;
+
+        try {
+          const response = await fetch(
+            `/api${channelPath(identity.nickname)}/publish/${publishing.session}/events`,
+            {
+              headers: { Authorization: `Bearer ${identity.token}` },
+              signal: eventsAbort.signal,
+            },
+          );
+          if (!response.ok || !response.body) throw new Error('sse_unavailable');
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          while (active.current === publishing && !eventsAbort.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              if (!line.startsWith('data: ')) continue;
+              const payload = JSON.parse(line.slice(6)) as { bitrate?: number };
+              if (typeof payload.bitrate === 'number') await applyBitrate(payload.bitrate);
+            }
+          }
+        } catch {
+          if (active.current === publishing && !eventsAbort.signal.aborted) {
+            publishing.targetTimer = window.setInterval(() => void refreshTarget(), 4000);
+          }
+        }
+      };
+
+      void watchTargetStream();
       void refreshTarget();
     } catch (e) {
       if (revision === generation.current) {
@@ -228,16 +315,18 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
     }
   };
 
-  const native = !!nativeCapture();
   return {
     start,
     stop,
-    stream: native ? viewer.stream : stream,
+    stream: previewEnabled ? (native ? viewer.stream : stream) : null,
     pc: native ? viewer.pc : pc,
     phase,
     error,
     native,
     nativeStatus,
+    previewEnabled,
+    previewPausedByWindow: native && !!nativeSession && previewEnabled && !windowVisible,
+    togglePreview: () => setPreviewEnabled((current) => !current),
     hasAudio: native ? !!nativeStatus?.audio : !!stream?.getAudioTracks().length,
   };
 }

@@ -21,21 +21,40 @@ var (
 	codecRateControl    = win32.GUID{Data1: 0x1c0608e9, Data2: 0x370c, Data3: 0x4710, Data4: [8]byte{0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}}
 	codecQualityVsSpeed = win32.GUID{Data1: 0x98332df8, Data2: 0x03cd, Data3: 0x476b, Data4: [8]byte{0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}}
 	codecForceKeyframe  = win32.GUID{Data1: 0x398c1b98, Data2: 0x8353, Data3: 0x475a, Data4: [8]byte{0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}}
+	codecLowLatencyMode = win32.GUID{Data1: 0x9c27891a, Data2: 0xed7a, Data3: 0x40e1, Data4: [8]byte{0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}}
+	codecBPictureCount  = win32.GUID{Data1: 0x8d390aac, Data2: 0xdc5c, Data3: 0x4200, Data4: [8]byte{0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}}
+	mfVideoPrimariesKey = win32.GUID{Data1: 0xdbfbe4d7, Data2: 0x0740, Data3: 0x4ee0, Data4: [8]byte{0x81, 0x92, 0x85, 0x0a, 0xb0, 0xe2, 0x19, 0x35}}
+	mfNominalRangeKey   = win32.GUID{Data1: 0xc21b8ee5, Data2: 0xb956, Data3: 0x4071, Data4: [8]byte{0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11}}
 )
 
-const preferredH264QualityVsSpeed = 75
+const (
+	preferredH264QualityVsSpeed = 75
+	cpuInputPoolSize            = 4
+)
 
 type hardwareCodecSpec struct {
 	name           string
 	subtype        *win32.GUID
 	profileKey     *win32.GUID
-	profile        uint32
+	profiles       []uint32
 	qualityVsSpeed uint32
 }
 
 var (
-	h264Codec = hardwareCodecSpec{"H.264", &mf.MFVideoFormat_H264, &mf.MF_MT_MPEG2_PROFILE, uint32(mf.EAVEncH264VProfile_Base), preferredH264QualityVsSpeed}
-	h265Codec = hardwareCodecSpec{"H.265", &mf.MFVideoFormat_HEVC, &mf.MF_MT_VIDEO_PROFILE, uint32(mf.EAVEncH265VProfile_Main_420_8), 60}
+	h264Codec = hardwareCodecSpec{
+		name:           "H.264",
+		subtype:        &mf.MFVideoFormat_H264,
+		profileKey:     &mf.MF_MT_MPEG2_PROFILE,
+		profiles:       []uint32{uint32(mf.EAVEncH264VProfile_High), uint32(mf.EAVEncH264VProfile_Main), uint32(mf.EAVEncH264VProfile_Base)},
+		qualityVsSpeed: preferredH264QualityVsSpeed,
+	}
+	h265Codec = hardwareCodecSpec{
+		name:           "H.265",
+		subtype:        &mf.MFVideoFormat_HEVC,
+		profileKey:     &mf.MF_MT_VIDEO_PROFILE,
+		profiles:       []uint32{uint32(mf.EAVEncH265VProfile_Main_420_8)},
+		qualityVsSpeed: 65,
+	}
 )
 
 type hardwareH264Encoder struct {
@@ -44,24 +63,28 @@ type hardwareH264Encoder struct {
 	outputInfo    mf.MFT_OUTPUT_STREAM_INFO
 	width, height int
 	inputRequests int
+	inFlight      int
 	base          time.Time
 	previousInput time.Time
 	frameDuration time.Duration
 	codecAPI      *mf.ICodecAPI
 	rateControl   string
 	codecName     string
+	d3dAware      bool
+	cpuPool       [cpuInputPoolSize]*mf.IMFMediaBuffer
+	cpuSlot       int
 }
 
 // The encoder must be created, driven and closed on the same locked OS thread.
 func openHardwareH264(width, height, fps, bitrate int) (*hardwareH264Encoder, error) {
-	return openHardwareVideo(h264Codec, width, height, fps, bitrate)
+	return openHardwareVideoWithD3D(h264Codec, width, height, fps, bitrate, nil)
 }
 
 func openHardwareH265(width, height, fps, bitrate int) (*hardwareH264Encoder, error) {
-	return openHardwareVideo(h265Codec, width, height, fps, bitrate)
+	return openHardwareVideoWithD3D(h265Codec, width, height, fps, bitrate, nil)
 }
 
-func openHardwareVideo(spec hardwareCodecSpec, width, height, fps, bitrate int) (_ *hardwareH264Encoder, err error) {
+func openHardwareVideoWithD3D(spec hardwareCodecSpec, width, height, fps, bitrate int, dxgiManager *mf.IMFDXGIDeviceManager) (_ *hardwareH264Encoder, err error) {
 	if width%2 != 0 || height%2 != 0 {
 		return nil, fmt.Errorf("%s requires even dimensions", spec.name)
 	}
@@ -101,7 +124,7 @@ func openHardwareVideo(spec hardwareCodecSpec, width, height, fps, bitrate int) 
 			continue
 		}
 		transform := (*mf.IMFTransform)(unsafe.Pointer(unknown))
-		encoder, configureErr := configureHardwareVideo(spec, transform, width, height, fps, bitrate)
+		encoder, configureErr := configureHardwareVideo(spec, transform, width, height, fps, bitrate, dxgiManager)
 		if configureErr == nil {
 			return encoder, nil
 		}
@@ -111,7 +134,7 @@ func openHardwareVideo(spec hardwareCodecSpec, width, height, fps, bitrate int) 
 	return nil, fmt.Errorf("Ни один аппаратный %s кодировщик не принял поток: %w", spec.name, errors.Join(failures...))
 }
 
-func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, width, height, fps, bitrate int) (*hardwareH264Encoder, error) {
+func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, width, height, fps, bitrate int, dxgiManager *mf.IMFDXGIDeviceManager) (*hardwareH264Encoder, error) {
 	var attributes *mf.IMFAttributes
 	if err := transform.GetAttributes(&attributes); err != nil {
 		return nil, err
@@ -120,7 +143,17 @@ func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, 
 		attributes.Release()
 		return nil, err
 	}
+	var d3dAwareFlag uint32
+	_ = attributes.GetUINT32(&mf.MF_SA_D3D11_AWARE, &d3dAwareFlag)
 	attributes.Release()
+
+	d3dEnabled := false
+	if dxgiManager != nil && d3dAwareFlag != 0 {
+		if transform.ProcessMessage(mf.MFT_MESSAGE_SET_D3D_MANAGER, uintptr(unsafe.Pointer(dxgiManager))) == nil {
+			d3dEnabled = true
+		}
+	}
+
 	codecAPI, _ := win32.QueryInterface[mf.ICodecAPI](transform, &mf.IID_ICodecAPI)
 	keepCodecAPI := false
 	defer func() {
@@ -130,12 +163,20 @@ func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, 
 	}()
 	rateControl := "режим драйвера"
 	if codecAPI != nil {
+		// Enforce zero-B-frame low-latency encoding for real-time screen sharing.
+		lowLatencyBool := codecBool(true)
+		if codecAPI.SetValue(&codecLowLatencyMode, &lowLatencyBool) != nil {
+			lowLatencyUI4 := codecUint32(1)
+			_ = codecAPI.SetValue(&codecLowLatencyMode, &lowLatencyUI4)
+		}
+		zeroBFrames := codecUint32(0)
+		_ = codecAPI.SetValue(&codecBPictureCount, &zeroBFrames)
+
 		mode := codecUint32(uint32(mf.EAVEncCommonRateControlMode_CBR))
 		if err := codecAPI.SetValue(&codecRateControl, &mode); err == nil {
 			rateControl = "CBR"
 		}
 		// Favor compression quality while retaining a measurable 60 FPS budget.
-		// Unsupported drivers keep their own preset.
 		quality := codecUint32(spec.qualityVsSpeed)
 		if err := codecAPI.SetValue(&codecQualityVsSpeed, &quality); err == nil {
 			var selected variant.VARIANT
@@ -146,22 +187,23 @@ func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, 
 			}
 		}
 	}
-	out, err := hardwareMediaType(spec, width, height, fps, bitrate, true)
-	if err != nil {
-		return nil, err
+
+	if err := setNegotiatedMediaTypes(spec, transform, width, height, fps, bitrate); err != nil {
+		if d3dEnabled {
+			_ = transform.ProcessMessage(mf.MFT_MESSAGE_SET_D3D_MANAGER, 0)
+			d3dEnabled = false
+			if retryErr := setNegotiatedMediaTypes(spec, transform, width, height, fps, bitrate); retryErr != nil {
+				return nil, retryErr
+			}
+		} else {
+			return nil, err
+		}
 	}
-	defer out.Release()
-	if err := transform.SetOutputType(0, out, 0); err != nil {
-		return nil, fmt.Errorf("%s output type: %w", spec.name, err)
+
+	if d3dEnabled {
+		rateControl += " · GPU"
 	}
-	in, err := hardwareMediaType(spec, width, height, fps, bitrate, false)
-	if err != nil {
-		return nil, err
-	}
-	defer in.Release()
-	if err := transform.SetInputType(0, in, 0); err != nil {
-		return nil, fmt.Errorf("NV12 input type: %w", err)
-	}
+
 	var info mf.MFT_OUTPUT_STREAM_INFO
 	if err := transform.GetOutputStreamInfo(0, &info); err != nil {
 		return nil, err
@@ -173,8 +215,28 @@ func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, 
 	if codecAPI == nil {
 		codecAPI, _ = win32.QueryInterface[mf.ICodecAPI](transform, &mf.IID_ICodecAPI)
 	}
-	encoder := &hardwareH264Encoder{transform: transform, events: events, outputInfo: info, width: width, height: height, frameDuration: time.Second / time.Duration(fps), codecAPI: codecAPI, rateControl: rateControl, codecName: spec.name}
-	// Some hardware drivers ignore MF_MT_AVG_BITRATE until the Codec API is set.
+	// Re-apply low-latency & zero B-frames after media type negotiation as some vendor MFTs reset them.
+	if codecAPI != nil {
+		lowLatencyBool := codecBool(true)
+		if codecAPI.SetValue(&codecLowLatencyMode, &lowLatencyBool) != nil {
+			lowLatencyUI4 := codecUint32(1)
+			_ = codecAPI.SetValue(&codecLowLatencyMode, &lowLatencyUI4)
+		}
+		zeroBFrames := codecUint32(0)
+		_ = codecAPI.SetValue(&codecBPictureCount, &zeroBFrames)
+	}
+	encoder := &hardwareH264Encoder{
+		transform:     transform,
+		events:        events,
+		outputInfo:    info,
+		width:         width,
+		height:        height,
+		frameDuration: time.Second / time.Duration(fps),
+		codecAPI:      codecAPI,
+		rateControl:   rateControl,
+		codecName:     spec.name,
+		d3dAware:      d3dEnabled,
+	}
 	if codecAPI != nil {
 		if err := encoder.SetBitrate(bitrate); err != nil {
 			log.Printf("%s encoder did not accept initial bitrate %d: %v", spec.name, bitrate, err)
@@ -192,7 +254,49 @@ func configureHardwareVideo(spec hardwareCodecSpec, transform *mf.IMFTransform, 
 	return encoder, nil
 }
 
-func hardwareMediaType(spec hardwareCodecSpec, width, height, fps, bitrate int, encoded bool) (*mf.IMFMediaType, error) {
+func setNegotiatedMediaTypes(spec hardwareCodecSpec, transform *mf.IMFTransform, width, height, fps, bitrate int) error {
+	var outErr error
+	for _, profile := range spec.profiles {
+		for _, extendedColor := range []bool{true, false} {
+			out, err := hardwareMediaType(spec, profile, width, height, fps, bitrate, true, extendedColor)
+			if err != nil {
+				outErr = err
+				continue
+			}
+			err = transform.SetOutputType(0, out, 0)
+			out.Release()
+			if err == nil {
+				outErr = nil
+				break
+			}
+			outErr = err
+		}
+		if outErr == nil {
+			break
+		}
+	}
+	if outErr != nil {
+		return fmt.Errorf("%s output type: %w", spec.name, outErr)
+	}
+
+	var inErr error
+	for _, extendedColor := range []bool{true, false} {
+		in, err := hardwareMediaType(spec, spec.profiles[0], width, height, fps, bitrate, false, extendedColor)
+		if err != nil {
+			inErr = err
+			continue
+		}
+		err = transform.SetInputType(0, in, 0)
+		in.Release()
+		if err == nil {
+			return nil
+		}
+		inErr = err
+	}
+	return fmt.Errorf("NV12 input type: %w", inErr)
+}
+
+func hardwareMediaType(spec hardwareCodecSpec, profile uint32, width, height, fps, bitrate int, encoded, extendedColor bool) (*mf.IMFMediaType, error) {
 	var mediaType *mf.IMFMediaType
 	if err := mf.MFCreateMediaType(&mediaType); err != nil {
 		return nil, err
@@ -220,17 +324,22 @@ func hardwareMediaType(spec hardwareCodecSpec, width, height, fps, bitrate int, 
 		mediaType.Release()
 		return nil, err
 	}
+	if extendedColor {
+		_ = mediaType.SetUINT32(&mf.MF_MT_YUV_MATRIX, uint32(mf.MFVideoTransferMatrix_BT709))
+		_ = mediaType.SetUINT32(&mfVideoPrimariesKey, uint32(mf.MFVideoPrimaries_BT709))
+		_ = mediaType.SetUINT32(&mfNominalRangeKey, uint32(mf.MFNominalRange_16_235))
+	}
 	if encoded {
 		if err := mediaType.SetUINT32(&mf.MF_MT_AVG_BITRATE, uint32(bitrate)); err != nil {
 			mediaType.Release()
 			return nil, err
 		}
-		if err := mediaType.SetUINT32(spec.profileKey, spec.profile); err != nil {
+		if err := mediaType.SetUINT32(spec.profileKey, profile); err != nil {
 			mediaType.Release()
 			return nil, err
 		}
-		if spec.name == "H.264" {
-			if err := mediaType.SetUINT32(&mf.MF_MT_MAX_KEYFRAME_SPACING, uint32(max(1, fps))); err != nil {
+		if extendedColor || spec.name == "H.264" {
+			if err := mediaType.SetUINT32(&mf.MF_MT_MAX_KEYFRAME_SPACING, uint32(max(1, fps))); err != nil && spec.name == "H.264" {
 				mediaType.Release()
 				return nil, err
 			}
@@ -244,17 +353,22 @@ func (e *hardwareH264Encoder) Close() {
 		return
 	}
 	_ = e.transform.ProcessMessage(mf.MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
-	// The asynchronous MFT can still hold input and output samples when capture
-	// stops. Discard them before shutting down its event queue and COM objects.
 	_ = e.transform.ProcessMessage(mf.MFT_MESSAGE_COMMAND_FLUSH, 0)
 	_ = e.transform.ProcessMessage(mf.MFT_MESSAGE_NOTIFY_END_STREAMING, 0)
+	if e.d3dAware {
+		_ = e.transform.ProcessMessage(mf.MFT_MESSAGE_SET_D3D_MANAGER, 0)
+	}
+	for i, buf := range e.cpuPool {
+		if buf != nil {
+			buf.Release()
+			e.cpuPool[i] = nil
+		}
+	}
 	if shutdown, err := win32.QueryInterface[mf.IMFShutdown](e.transform, &mf.IID_IMFShutdown); err == nil {
 		if err := shutdown.Shutdown(); err != nil {
-			log.Printf("H.264 encoder shutdown: %v", err)
+			log.Printf("%s encoder shutdown: %v", e.codecName, err)
 		}
 		shutdown.Release()
-	} else {
-		log.Printf("H.264 encoder shutdown unavailable: %v", err)
 	}
 	e.events.Release()
 	if e.codecAPI != nil {
@@ -274,6 +388,15 @@ func codecUint32(value uint32) variant.VARIANT {
 	var result variant.VARIANT
 	*(*uint16)(unsafe.Pointer(&result)) = uint16(variant.VT_UI4)
 	*(*uint32)(unsafe.Add(unsafe.Pointer(&result), 8)) = value
+	return result
+}
+
+func codecBool(value bool) variant.VARIANT {
+	var result variant.VARIANT
+	*(*uint16)(unsafe.Pointer(&result)) = uint16(variant.VT_BOOL)
+	if value {
+		*(*int16)(unsafe.Add(unsafe.Pointer(&result), 8)) = -1
+	}
 	return result
 }
 
@@ -300,93 +423,133 @@ func (e *hardwareH264Encoder) ForceKeyframe() error {
 	return e.codecAPI.SetValue(&codecForceKeyframe, &value)
 }
 
-// Poll drains asynchronous MFT events, submits the newest capture when the
-// encoder asks for input, and returns any completed H.264 access units.
-func (e *hardwareH264Encoder) Poll(nv12 []byte, at time.Time) ([]encodedH264Frame, error) {
-	var output []encodedH264Frame
-	for pass := 0; pass < 2; pass++ {
-		for i := 0; i < 64; i++ {
-			var event *mf.IMFMediaEvent
-			err := e.events.GetEvent(mf.MF_EVENT_FLAG_NO_WAIT, &event)
-			if errors.Is(err, win32.HRESULT(mf.MF_E_NO_EVENTS_AVAILABLE)) {
-				break
-			}
-			if err != nil {
-				return output, fmt.Errorf("%s event: %w", e.codecName, err)
-			}
-			var kind uint32
-			err = event.GetType(&kind)
-			event.Release()
-			if err != nil {
-				return output, err
-			}
-			switch kind {
-			case uint32(mf.METransformNeedInput):
-				e.inputRequests++
-			case uint32(mf.METransformHaveOutput):
-				frame, err := e.readOutput()
-				if err != nil {
-					return output, err
-				}
-				if len(frame.Data) > 0 {
-					output = append(output, frame)
-				}
-			}
-		}
-		if pass == 0 && nv12 != nil && e.inputRequests > 0 {
-			if err := e.writeInput(nv12, at); err != nil {
-				return output, err
-			}
-			e.inputRequests--
-		}
-	}
-	return output, nil
-}
-
-func (e *hardwareH264Encoder) writeInput(nv12 []byte, at time.Time) error {
-	want := e.width * e.height * 3 / 2
-	if len(nv12) != want {
-		return fmt.Errorf("NV12 input has %d bytes, expected %d", len(nv12), want)
-	}
-	var buffer *mf.IMFMediaBuffer
-	if err := mf.MFCreateMemoryBuffer(uint32(want), &buffer); err != nil {
-		return err
-	}
-	defer buffer.Release()
-	var data *byte
-	if err := buffer.Lock(&data, nil, nil); err != nil {
-		return err
-	}
-	copy(unsafe.Slice(data, want), nv12)
-	if err := buffer.Unlock(); err != nil {
-		return err
-	}
-	if err := buffer.SetCurrentLength(uint32(want)); err != nil {
-		return err
-	}
-	var sample *mf.IMFSample
-	if err := mf.MFCreateSample(&sample); err != nil {
-		return err
-	}
-	defer sample.Release()
-	if err := sample.AddBuffer(buffer); err != nil {
-		return err
-	}
+func (e *hardwareH264Encoder) sampleTiming(at time.Time) (int64, int64) {
 	if e.base.IsZero() {
 		e.base = at
-	}
-	if err := sample.SetSampleTime(at.Sub(e.base).Nanoseconds() / 100); err != nil {
-		return err
 	}
 	duration := e.frameDuration
 	if !e.previousInput.IsZero() && at.After(e.previousInput) {
 		duration = at.Sub(e.previousInput)
 	}
 	e.previousInput = at
-	if err := sample.SetSampleDuration(int64(duration) / 100); err != nil {
-		return err
+	return at.Sub(e.base).Nanoseconds() / 100, int64(duration) / 100
+}
+
+func (e *hardwareH264Encoder) drainEvents() ([]encodedH264Frame, error) {
+	var output []encodedH264Frame
+	for i := 0; i < 64; i++ {
+		var event *mf.IMFMediaEvent
+		err := e.events.GetEvent(mf.MF_EVENT_FLAG_NO_WAIT, &event)
+		if errors.Is(err, win32.HRESULT(mf.MF_E_NO_EVENTS_AVAILABLE)) {
+			break
+		}
+		if err != nil {
+			return output, fmt.Errorf("%s event: %w", e.codecName, err)
+		}
+		var kind uint32
+		err = event.GetType(&kind)
+		event.Release()
+		if err != nil {
+			return output, err
+		}
+		switch kind {
+		case uint32(mf.METransformNeedInput):
+			e.inputRequests++
+		case uint32(mf.METransformHaveOutput):
+			if e.inFlight > 0 {
+				e.inFlight--
+			}
+			frame, err := e.readOutput()
+			if err != nil {
+				return output, err
+			}
+			if len(frame.Data) > 0 {
+				output = append(output, frame)
+			}
+		}
 	}
-	return e.transform.ProcessInput(0, sample, 0)
+	return output, nil
+}
+
+// PrepareInput drains asynchronous MFT events and reports whether the encoder
+// has an open input slot ready for a new GPU or CPU sample right now.
+func (e *hardwareH264Encoder) PrepareInput() ([]encodedH264Frame, bool, error) {
+	out, err := e.drainEvents()
+	return out, e.inputRequests > 0, err
+}
+
+func (e *hardwareH264Encoder) SubmitSample(sample *mf.IMFSample) ([]encodedH264Frame, error) {
+	if e.inputRequests <= 0 {
+		return nil, nil
+	}
+	if err := e.transform.ProcessInput(0, sample, 0); err != nil {
+		return nil, err
+	}
+	e.inputRequests--
+	e.inFlight++
+	return e.drainEvents()
+}
+
+// Poll drains asynchronous MFT events, submits the newest CPU NV12 capture when
+// the encoder asks for input, and returns any completed access units.
+func (e *hardwareH264Encoder) Poll(nv12 []byte, at time.Time) ([]encodedH264Frame, error) {
+	output, canWrite, err := e.PrepareInput()
+	if err != nil || nv12 == nil || !canWrite {
+		return output, err
+	}
+	sample, err := e.cpuSample(nv12, at)
+	if err != nil {
+		return output, err
+	}
+	defer sample.Release()
+	more, err := e.SubmitSample(sample)
+	output = append(output, more...)
+	return output, err
+}
+
+func (e *hardwareH264Encoder) cpuSample(nv12 []byte, at time.Time) (*mf.IMFSample, error) {
+	want := e.width * e.height * 3 / 2
+	if len(nv12) != want {
+		return nil, fmt.Errorf("NV12 input has %d bytes, expected %d", len(nv12), want)
+	}
+	slot := e.cpuSlot
+	e.cpuSlot = (e.cpuSlot + 1) % len(e.cpuPool)
+	buffer := e.cpuPool[slot]
+	if buffer == nil {
+		if err := mf.MFCreateMemoryBuffer(uint32(want), &buffer); err != nil {
+			return nil, err
+		}
+		e.cpuPool[slot] = buffer
+	}
+	var data *byte
+	if err := buffer.Lock(&data, nil, nil); err != nil {
+		return nil, err
+	}
+	copy(unsafe.Slice(data, want), nv12)
+	if err := buffer.Unlock(); err != nil {
+		return nil, err
+	}
+	if err := buffer.SetCurrentLength(uint32(want)); err != nil {
+		return nil, err
+	}
+	var sample *mf.IMFSample
+	if err := mf.MFCreateSample(&sample); err != nil {
+		return nil, err
+	}
+	if err := sample.AddBuffer(buffer); err != nil {
+		sample.Release()
+		return nil, err
+	}
+	sampleTime, sampleDuration := e.sampleTiming(at)
+	if err := sample.SetSampleTime(sampleTime); err != nil {
+		sample.Release()
+		return nil, err
+	}
+	if err := sample.SetSampleDuration(sampleDuration); err != nil {
+		sample.Release()
+		return nil, err
+	}
+	return sample, nil
 }
 
 func (e *hardwareH264Encoder) readOutput() (encodedH264Frame, error) {

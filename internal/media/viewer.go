@@ -2,6 +2,7 @@ package media
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/cc"
@@ -13,13 +14,21 @@ import (
 
 // Each viewer gets its own congestion estimator and bounded pacer. The
 // publisher's receive-side transport feedback remains independent of viewers.
-func newViewerPeer(settings webrtc.SettingEngine, config webrtc.Configuration) (*webrtc.PeerConnection, *viewerPacer, error) {
+func newViewerPeer(settings webrtc.SettingEngine, config webrtc.Configuration, onFeedback ...func()) (*webrtc.PeerConnection, *viewerPacer, error) {
 	engine := &webrtc.MediaEngine{}
 	if err := engine.RegisterDefaultCodecs(); err != nil {
 		return nil, nil, err
 	}
-	var pc *webrtc.PeerConnection
-	pacer := newViewerPacer(func() { _ = pc.Close() })
+	var peer atomic.Pointer[webrtc.PeerConnection]
+	pacer := newViewerPacer(func() {
+		if pc := peer.Load(); pc != nil {
+			_ = pc.Close()
+		}
+	})
+	var notify func()
+	if len(onFeedback) > 0 {
+		notify = onFeedback[0]
+	}
 	registry := &interceptor.Registry{}
 	controller, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
 		estimator, err := gcc.NewSendSideBWE(
@@ -31,7 +40,7 @@ func newViewerPeer(settings webrtc.SettingEngine, config webrtc.Configuration) (
 		if err != nil {
 			return nil, err
 		}
-		return &viewerEstimator{BandwidthEstimator: estimator, pacer: pacer}, nil
+		return &viewerEstimator{BandwidthEstimator: estimator, pacer: pacer, notify: notify}, nil
 	})
 	if err != nil {
 		_ = pacer.Close()
@@ -49,17 +58,19 @@ func newViewerPeer(settings webrtc.SettingEngine, config webrtc.Configuration) (
 		return nil, nil, err
 	}
 	registry.Add(&viewerHeadersFactory{pacer: pacer})
-	pc, err = webrtc.NewAPI(webrtc.WithMediaEngine(engine), webrtc.WithInterceptorRegistry(registry), webrtc.WithSettingEngine(settings)).NewPeerConnection(config)
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(engine), webrtc.WithInterceptorRegistry(registry), webrtc.WithSettingEngine(settings)).NewPeerConnection(config)
 	if err != nil {
 		_ = pacer.Close()
 		return nil, nil, err
 	}
+	peer.Store(pc)
 	return pc, pacer, nil
 }
 
 type viewerEstimator struct {
 	cc.BandwidthEstimator
-	pacer *viewerPacer
+	pacer  *viewerPacer
+	notify func()
 }
 
 func (v *viewerEstimator) WriteRTCP(packets []rtcp.Packet, attributes interceptor.Attributes) error {
@@ -68,8 +79,12 @@ func (v *viewerEstimator) WriteRTCP(packets []rtcp.Packet, attributes intercepto
 	}
 	stats := v.GetStats()
 	loss, _ := stats["averageLoss"].(float64)
-	v.pacer.observeCongestion(stats["usage"] == "overuse" || loss > 0.1)
-	v.pacer.observeFeedback(v.GetTargetBitrate())
+	changed := v.pacer.observeCongestion(stats["usage"] == "overuse" || loss > 0.1)
+	if v.pacer.observeFeedback(v.GetTargetBitrate()) || changed {
+		if v.notify != nil {
+			v.notify()
+		}
+	}
 	return nil
 }
 

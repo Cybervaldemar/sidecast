@@ -1,29 +1,63 @@
 import type { StreamSettings, StreamStats } from '../types';
 import { AUDIO_BITRATE, GAME_AUDIO_CONSTRAINTS, withGameAudio } from './audio';
 
-export async function offer(pc: RTCPeerConnection): Promise<RTCSessionDescriptionInit> {
+export async function offer(
+  pc: RTCPeerConnection,
+  onLateCandidate?: (candidate: RTCIceCandidateInit) => void,
+): Promise<RTCSessionDescriptionInit> {
+  let settled = false;
   const done = new Promise<void>((resolve, reject) => {
+    let quickWindow: ReturnType<typeof setTimeout> | undefined;
+
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(quickWindow);
       pc.removeEventListener('icegatheringstatechange', check);
       pc.removeEventListener('connectionstatechange', closed);
     };
 
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
     const check = () => {
-      if (pc.iceGatheringState === 'complete') {
-        cleanup();
-        resolve();
-      }
+      if (pc.iceGatheringState === 'complete') finish();
     };
 
     const closed = () => {
-      if (pc.connectionState === 'closed') {
+      if (pc.connectionState === 'closed' && !settled) {
+        settled = true;
         cleanup();
         reject(new Error('Подключение остановлено.'));
       }
     };
 
+    pc.addEventListener('icecandidate', (event) => {
+      if (!event.candidate) {
+        finish();
+
+        return;
+      }
+
+      if (!settled) {
+        // Once at least one local candidate is gathered, wait briefly for fast
+        // LAN/STUN candidates and then proceed immediately via Trickle ICE.
+        if (quickWindow === undefined) quickWindow = setTimeout(finish, 150);
+      } else if (onLateCandidate) {
+        onLateCandidate(event.candidate.toJSON());
+      }
+    });
+
     const timer = setTimeout(() => {
+      if (pc.localDescription?.sdp?.includes('a=candidate:')) {
+        finish();
+
+        return;
+      }
+      settled = true;
       cleanup();
       reject(new Error('Сеть не ответила вовремя. Проверьте доступность STUN/TURN.'));
     }, 12000);
@@ -46,7 +80,10 @@ export async function capture(settings: StreamSettings) {
   const windowAudio = settings.audioSource === 'window';
   const options = {
     // Keep the bitrate budget focused on 60 complete frames per second.
-    video: { frameRate: { ideal: 60, max: 60 }, displaySurface: 'window' },
+    video: {
+      frameRate: { ideal: 60, max: 60 },
+      ...(windowAudio ? { displaySurface: 'window' } : {}),
+    },
     // Let Chrome start the audio source with its own defaults. Apply the
     // game-audio preferences to the track only after capture succeeds.
     audio: settings.includeAudio,

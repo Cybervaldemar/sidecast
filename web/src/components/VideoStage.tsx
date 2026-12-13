@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Maximize, Minimize, MonitorPlay } from 'lucide-react';
+import { Eye, EyeOff, Maximize, Minimize, MonitorPlay } from 'lucide-react';
 
 export function VideoStage({
   stream,
   preview = false,
+  previewEnabled = true,
+  onTogglePreview,
   waiting,
   title,
   subtitle,
@@ -12,6 +14,8 @@ export function VideoStage({
 }: {
   stream: MediaStream | null;
   preview?: boolean;
+  previewEnabled?: boolean;
+  onTogglePreview?: () => void;
   waiting?: boolean;
   title?: string;
   subtitle?: string;
@@ -43,7 +47,11 @@ export function VideoStage({
       void video.current
         .play()
         .catch(() => setError('Нажмите кнопку воспроизведения, чтобы начать просмотр.'));
-    else if (!preview && document.fullscreenElement === video.current)
+    else if (
+      !preview &&
+      (document.fullscreenElement === video.current ||
+        document.fullscreenElement === container.current)
+    )
       void document.exitFullscreen().catch(() => {});
   }, [stream, preview]);
 
@@ -65,12 +73,13 @@ export function VideoStage({
   }
 
   const message = error || connectionError;
+  const pausedPreview = preview && live && !previewEnabled;
 
   return (
     <div className={`video-stage ${stream ? 'has-stream' : ''}`} ref={container}>
       {preview && (
         <div className="stage-label" role="status">
-          ПРЕДПРОСМОТР
+          {pausedPreview ? 'ПРЕДПРОСМОТР СКРЫТ' : 'ПРЕДПРОСМОТР'}
         </div>
       )}
       <video
@@ -87,8 +96,12 @@ export function VideoStage({
           <div className={`stage-empty-icon ${waiting ? 'waiting' : ''}`}>
             <MonitorPlay size={32} strokeWidth={1.4} />
           </div>
-          <h3>{title ?? 'Здесь появится ваш экран'}</h3>
-          <p>{subtitle ?? 'Выберите окно, вкладку или весь экран,\nчтобы поделиться моментом.'}</p>
+          <h3>{pausedPreview ? 'Предпросмотр на паузе' : (title ?? 'Здесь появится ваш экран')}</h3>
+          <p>
+            {pausedPreview
+              ? 'Локальное декодирование отключено для экономии ресурсов в игре.\nТрансляция для зрителей продолжается.'
+              : (subtitle ?? 'Выберите окно, вкладку или весь экран,\nчтобы поделиться моментом.')}
+          </p>
           {waiting && (
             <span className="waiting-label">
               <span className="tiny-dot" /> Подключимся автоматически
@@ -99,14 +112,37 @@ export function VideoStage({
       {preview && (
         <div className="stage-controls">
           <span>
-            {stream
-              ? 'Локальный предпросмотр · звук выключен'
-              : live
-                ? 'Просмотр доступен по ссылке зрителя'
-                : 'Готовы, когда будете готовы вы'}
+            {pausedPreview
+              ? 'Предпросмотр выключен · эфир идёт'
+              : stream
+                ? 'Локальный предпросмотр · звук выключен'
+                : live
+                  ? 'Просмотр доступен по ссылке зрителя'
+                  : 'Готовы, когда будете готовы вы'}
           </span>
           <div>
+            {onTogglePreview && (
+              <button
+                type="button"
+                className="icon-button"
+                onClick={onTogglePreview}
+                aria-label={
+                  previewEnabled
+                    ? 'Скрыть локальный предпросмотр'
+                    : 'Показать локальный предпросмотр'
+                }
+                aria-pressed={!previewEnabled}
+                title={
+                  previewEnabled
+                    ? 'Скрыть предпросмотр для экономии ресурсов'
+                    : 'Показать локальный предпросмотр'
+                }
+              >
+                {previewEnabled ? <Eye size={18} /> : <EyeOff size={18} />}
+              </button>
+            )}
             <button
+              type="button"
               className="icon-button"
               disabled={!stream && !fullscreen}
               onClick={() => void toggleFullscreen()}

@@ -41,7 +41,7 @@ export function Studio({
           bitrate: publisher.nativeStatus.bitrate / 1_000_000,
         }
       : peerStats;
-  const { reachable } = useChannelStatus(identity?.nickname ?? '');
+  const { status, reachable } = useChannelStatus(identity?.nickname ?? '');
 
   const updating = application.updatePhase !== 'idle';
   const busy = publisher.phase !== 'idle' || application.stopping;
@@ -170,12 +170,19 @@ export function Studio({
               <VideoStage
                 stream={publisher.stream}
                 preview
+                previewEnabled={publisher.previewEnabled}
+                onTogglePreview={publisher.togglePreview}
                 live={live}
                 subtitle={
                   publisher.native ? 'Выберите монитор или окно в настройках эфира.' : undefined
                 }
               />
-              <StatsBar stats={stats} live={live} />
+              <StatsBar
+                stats={stats}
+                live={live}
+                viewers={status?.viewers ?? 0}
+                maxViewers={config?.maxViewers}
+              />
               <div className="broadcast-actions">
                 <div>
                   <span className={`action-status ${live ? 'text-green' : ''}`}>
@@ -191,7 +198,9 @@ export function Studio({
                   {live && (
                     <p>
                       {publisher.hasAudio
-                        ? 'Видео и звук передаются'
+                        ? publisher.nativeStatus?.audioSource === 'window'
+                          ? 'Видео и изолированный звук окна передаются'
+                          : 'Видео и звук передаются'
                         : 'Видео передаётся · аудиодорожка отсутствует'}
                       {publisher.nativeStatus?.codec &&
                         ` · ${publisher.nativeStatus.codec === 'video/H265' ? 'аппаратный H.265' : publisher.nativeStatus.codec === 'video/H264' ? 'аппаратный H.264' : 'VP8'}`}

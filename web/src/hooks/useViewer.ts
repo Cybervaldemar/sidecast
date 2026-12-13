@@ -1,13 +1,35 @@
 import { useEffect, useState } from 'react';
 import { api, channelPath, errorMessage } from '../lib/api';
 import { offer } from '../lib/rtc';
-import type { Negotiation, ServerConfig } from '../types';
+import type { LatencyMode, Negotiation, ServerConfig } from '../types';
+
+export interface ViewerOptions {
+  preview?: boolean;
+  secret?: string;
+  latencyMode?: LatencyMode;
+}
+
+function applyJitterTarget(pc: RTCPeerConnection | null, mode: LatencyMode) {
+  if (!pc) return;
+
+  const targetMs = mode === 'lan' ? 20 : 250;
+
+  for (const receiver of pc.getReceivers()) {
+    try {
+      if ('jitterBufferTarget' in receiver)
+        (receiver as RTCRtpReceiver & { jitterBufferTarget: number }).jitterBufferTarget = targetMs;
+    } catch {
+      /* Optional browser hint. */
+    }
+  }
+}
 
 export function useViewer(
   nickname: string,
   session: string,
   live: boolean,
   config: ServerConfig | null,
+  options?: ViewerOptions,
 ) {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [pc, setPC] = useState<RTCPeerConnection | null>(null);
@@ -15,6 +37,13 @@ export function useViewer(
   const [connected, setConnected] = useState(false);
   const configured = config !== null;
   const iceServers = JSON.stringify(config?.iceServers ?? []);
+  const preview = !!options?.preview;
+  const secret = options?.secret;
+  const latencyMode: LatencyMode = options?.latencyMode ?? 'buffer';
+
+  useEffect(() => {
+    applyJitterTarget(pc, latencyMode);
+  }, [pc, latencyMode]);
 
   useEffect(() => {
     setStream(null);
@@ -57,6 +86,25 @@ export function useViewer(
       peer = current;
 
       const media = new MediaStream();
+      const pendingCandidates: RTCIceCandidateInit[] = [];
+
+      const sendCandidate = (candidate: RTCIceCandidateInit) => {
+        if (!active || peer !== current) return;
+
+        if (!subscription?.viewerId) {
+          pendingCandidates.push(candidate);
+
+          return;
+        }
+
+        void api(
+          `${channelPath(nickname)}/subscribe/${subscription.sessionId}/${subscription.viewerId}/candidates`,
+          {
+            method: 'POST',
+            body: JSON.stringify(candidate),
+          },
+        ).catch(() => {});
+      };
 
       setPC(current);
       setConnected(false);
@@ -68,7 +116,7 @@ export function useViewer(
         try {
           if ('jitterBufferTarget' in event.receiver)
             (event.receiver as RTCRtpReceiver & { jitterBufferTarget: number }).jitterBufferTarget =
-              250;
+              latencyMode === 'lan' ? 20 : 250;
         } catch {
           /* Optional browser hint. */
         }
@@ -95,14 +143,18 @@ export function useViewer(
       };
 
       try {
-        const description = await offer(current);
+        const description = await offer(current, sendCandidate);
 
         if (!active) return;
 
-        const result = await api<Negotiation>(`${channelPath(nickname)}/subscribe`, {
-          method: 'POST',
-          body: JSON.stringify({ description }),
-        });
+        const result = await api<Negotiation>(
+          `${channelPath(nickname)}/subscribe`,
+          {
+            method: 'POST',
+            body: JSON.stringify(preview ? { description, preview: true } : { description }),
+          },
+          preview ? secret : undefined,
+        );
 
         if (!active || peer !== current) {
           unsubscribe(result);
@@ -112,6 +164,8 @@ export function useViewer(
 
         subscription = result;
         await current.setRemoteDescription(result.description);
+
+        for (const candidate of pendingCandidates.splice(0)) sendCandidate(candidate);
 
         if (active) setError('');
       } catch (e) {
@@ -135,7 +189,7 @@ export function useViewer(
       release();
       window.removeEventListener('pagehide', pagehide);
     };
-  }, [nickname, session, live, configured, iceServers]);
+  }, [nickname, session, live, configured, iceServers, preview, secret]);
 
   return { stream, pc, error, connected };
 }

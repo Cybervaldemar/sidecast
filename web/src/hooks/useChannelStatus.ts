@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getStatus } from '../lib/api';
+import { channelPath, getStatus } from '../lib/api';
 import type { ChannelStatus } from '../types';
 
 export function useChannelStatus(nickname: string) {
@@ -13,6 +13,22 @@ export function useChannelStatus(nickname: string) {
 
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let source: EventSource | null = null;
+
+    if (typeof EventSource !== 'undefined') {
+      source = new EventSource(`/api${channelPath(nickname)}/events`);
+      source.addEventListener('status', (event) => {
+        if (controller.signal.aborted) return;
+
+        try {
+          const next = JSON.parse((event as MessageEvent<string>).data) as ChannelStatus;
+          setStatus(next);
+          setReachable(true);
+        } catch {
+          // Ignore malformed event payloads.
+        }
+      });
+    }
 
     async function poll() {
       try {
@@ -25,7 +41,7 @@ export function useChannelStatus(nickname: string) {
       } catch {
         if (!controller.signal.aborted) setReachable(false);
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 2000);
+        if (!controller.signal.aborted) timer = setTimeout(poll, source ? 3500 : 2000);
       }
     }
 
@@ -34,6 +50,7 @@ export function useChannelStatus(nickname: string) {
     return () => {
       controller.abort();
       clearTimeout(timer);
+      source?.close();
     };
   }, [nickname]);
 

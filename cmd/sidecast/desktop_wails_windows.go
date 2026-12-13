@@ -19,6 +19,8 @@ import (
 	"sidecast/web"
 )
 
+const experimentalHEVC = true
+
 func runDesktop(ctx context.Context, _ string, stop context.CancelFunc, _ bool, handler http.Handler, store *channels.Store, hub *media.Hub, ready func() error) error {
 	capture := newCaptureController(store, hub)
 	defer capture.Stop()

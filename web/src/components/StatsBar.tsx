@@ -1,7 +1,17 @@
-import { Activity, Gauge, Monitor } from 'lucide-react';
+import { Activity, Gauge, Monitor, Users } from 'lucide-react';
 import type { StreamStats } from '../types';
 
-export function StatsBar({ stats, live }: { stats: StreamStats; live: boolean }) {
+export function StatsBar({
+  stats,
+  live,
+  viewers = 0,
+  maxViewers,
+}: {
+  stats: StreamStats;
+  live: boolean;
+  viewers?: number;
+  maxViewers?: number;
+}) {
   const items = [
     {
       icon: Monitor,
@@ -14,6 +24,12 @@ export function StatsBar({ stats, live }: { stats: StreamStats; live: boolean })
       label: 'Битрейт',
       value: stats.bitrate != null ? stats.bitrate.toFixed(1) : '—',
       unit: 'Мбит/с',
+    },
+    {
+      icon: Users,
+      label: 'Зрители',
+      value: live ? String(viewers) : '—',
+      unit: live ? (maxViewers ? `из ${maxViewers}` : 'онлайн') : 'не в эфире',
     },
     {
       icon: Activity,

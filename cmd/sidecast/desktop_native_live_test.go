@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	d3d11 "github.com/deploymenttheory/go-bindings-win32/bindings/win32/graphics/direct3d11"
+	dxgicommon "github.com/deploymenttheory/go-bindings-win32/bindings/win32/graphics/dxgi/common"
 	variant "github.com/deploymenttheory/go-bindings-win32/bindings/win32/system/variant"
 	"github.com/go-mswin/screencapture"
 	"github.com/pion/rtp/codecs"
@@ -113,7 +115,7 @@ func TestNativeWindowStreamLive(t *testing.T) {
 	if source == "" {
 		t.Skip("Sidecast test window not open")
 	}
-	session, err := controller.Start("native-smoke", token, source, false, "h264", media.DefaultVideoBitrate)
+	session, err := controller.Start("native-smoke", token, source, false, "window", "h265", media.DefaultVideoBitrate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,4 +340,110 @@ func TestHardwareH265Encode1440p60Live(t *testing.T) {
 	}
 	elapsed := time.Since(start).Seconds()
 	t.Logf("1440p60 H.265 %s: %d frames in %.1f s, %.1f FPS, %.1f Mbit/s encoded", encoder.rateControl, outputs, elapsed, float64(outputs)/elapsed, float64(bytes*8)/elapsed/1_000_000)
+}
+
+func TestWGCD3D11ZeroCopyLive(t *testing.T) {
+	if os.Getenv("SIDECAST_NATIVE_LIVE") != "1" {
+		t.Skip("set SIDECAST_NATIVE_LIVE=1")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	displays, err := screencapture.Displays(ctx)
+	if err != nil || len(displays) == 0 {
+		t.Fatalf("displays: %v", err)
+	}
+	width := displays[0].PixelWidth &^ 1
+	height := displays[0].PixelHeight &^ 1
+	pipeline, err := newD3D11VideoPipeline(width, height, 60)
+	if err != nil {
+		t.Fatalf("D3D11 pipeline: %v", err)
+	}
+	defer pipeline.Close()
+	wgc, wgcErr := openWGCCapture("display", uintptr(displays[0].ID), pipeline)
+	if wgc != nil {
+		defer wgc.Close()
+	} else {
+		t.Logf("WGC unavailable in current process token (%v); testing D3D11 GPU zero-copy directly", wgcErr)
+	}
+	encoder, err := openHardwareVideoWithD3D(h265Codec, width, height, 60, media.DefaultVideoBitrate, pipeline.dxgiManager)
+	if err != nil {
+		encoder, err = openHardwareVideoWithD3D(h264Codec, width, height, 60, media.DefaultVideoBitrate, pipeline.dxgiManager)
+	}
+	if err != nil {
+		t.Fatalf("hardware encoder with D3D11: %v", err)
+	}
+	defer encoder.Close()
+
+	var syntheticTex *d3d11.ID3D11Texture2D
+	if wgc == nil {
+		desc := d3d11.D3D11_TEXTURE2D_DESC{
+			Width:      uint32(width),
+			Height:     uint32(height),
+			MipLevels:  1,
+			ArraySize:  1,
+			Format:     dxgicommon.DXGI_FORMAT_B8G8R8A8_UNORM,
+			SampleDesc: dxgicommon.DXGI_SAMPLE_DESC{Count: 1},
+			Usage:      d3d11.D3D11_USAGE_DEFAULT,
+			BindFlags:  uint32(d3d11.D3D11_BIND_RENDER_TARGET | d3d11.D3D11_BIND_SHADER_RESOURCE),
+		}
+		if err := pipeline.device.CreateTexture2D(&desc, nil, &syntheticTex); err != nil {
+			t.Fatalf("CreateTexture2D: %v", err)
+		}
+		defer syntheticTex.Release()
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var encodedCount int
+	for time.Now().Before(deadline) && encodedCount < 5 {
+		out, canWrite, prepErr := encoder.PrepareInput()
+		if prepErr != nil {
+			t.Fatal(prepErr)
+		}
+		if wgc != nil {
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			frame, waitErr := wgc.WaitFrame(waitCtx)
+			waitCancel()
+			if frame != nil {
+				if canWrite {
+					st, dur := encoder.sampleTiming(frame.at)
+					sample, convErr := pipeline.ConvertToNV12Sample(frame.texture, st, dur)
+					frame.Release()
+					if convErr != nil {
+						t.Fatalf("ConvertToNV12Sample: %v", convErr)
+					}
+					more, subErr := encoder.SubmitSample(sample)
+					sample.Release()
+					if subErr != nil {
+						t.Fatalf("SubmitSample: %v", subErr)
+					}
+					out = append(out, more...)
+				} else {
+					frame.Release()
+				}
+			} else if waitErr != nil && waitErr != errNoWGCFrame {
+				t.Fatal(waitErr)
+			}
+		} else if canWrite {
+			st, dur := encoder.sampleTiming(time.Now())
+			sample, convErr := pipeline.ConvertToNV12Sample(syntheticTex, st, dur)
+			if convErr != nil {
+				t.Fatalf("ConvertToNV12Sample: %v", convErr)
+			}
+			more, subErr := encoder.SubmitSample(sample)
+			sample.Release()
+			if subErr != nil {
+				t.Fatalf("SubmitSample: %v", subErr)
+			}
+			out = append(out, more...)
+		} else {
+			time.Sleep(5 * time.Millisecond)
+		}
+		encodedCount += len(out)
+	}
+	if encodedCount == 0 {
+		t.Fatal("D3D11 zero-copy pipeline produced no encoded frames")
+	}
+	t.Logf("D3D11 zero-copy (%s, %s, d3dAware=%v, wgc=%v) encoded %d frames at %dx%d", encoder.codecName, encoder.rateControl, encoder.d3dAware, wgc != nil, encodedCount, width, height)
 }

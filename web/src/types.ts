@@ -22,6 +22,8 @@ export interface ChannelStatus {
   codec?: string;
 }
 
+export type LatencyMode = 'lan' | 'buffer';
+
 export interface StreamSettings {
   videoCodec: 'h265' | 'h264';
   videoBitrate: 10 | 15 | 20 | 25 | 30;

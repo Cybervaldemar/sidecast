@@ -5,7 +5,17 @@ package network
 import (
 	"net"
 	"sort"
+	"sync"
+	"time"
 )
+
+const addressCacheTTL = 5 * time.Second
+
+var addressCache struct {
+	mu      sync.Mutex
+	expires time.Time
+	values  []string
+}
 
 type preference struct {
 	gateway  bool
@@ -20,6 +30,24 @@ type candidate struct {
 }
 
 func Addresses() []string {
+	addressCache.mu.Lock()
+	if time.Now().Before(addressCache.expires) && addressCache.values != nil {
+		cached := append([]string(nil), addressCache.values...)
+		addressCache.mu.Unlock()
+		return cached
+	}
+	addressCache.mu.Unlock()
+
+	discovered := discoverAddresses()
+
+	addressCache.mu.Lock()
+	addressCache.values = discovered
+	addressCache.expires = time.Now().Add(addressCacheTTL)
+	addressCache.mu.Unlock()
+	return append([]string(nil), discovered...)
+}
+
+func discoverAddresses() []string {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return []string{}

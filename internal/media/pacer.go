@@ -54,12 +54,23 @@ type viewerPacer struct {
 	failed         func()
 }
 
-func (p *viewerPacer) observeFeedback(rate int) {
+func (p *viewerPacer) observeFeedback(rate int) bool {
 	p.mu.Lock()
-	if rate > 0 {
-		p.feedbackRate = rate
+	defer p.mu.Unlock()
+	if rate <= 0 {
+		return false
 	}
-	p.mu.Unlock()
+	prev := p.feedbackRate
+	p.feedbackRate = rate
+	congested := !p.congestedSince.IsZero() && time.Since(p.congestedSince) >= time.Second
+	if !congested {
+		return false
+	}
+	diff := rate - prev
+	if diff < 0 {
+		diff = -diff
+	}
+	return prev == 0 || diff >= max(250_000, prev/10)
 }
 
 func (p *viewerPacer) feedbackTarget() (int, bool) {
@@ -109,14 +120,19 @@ func (p *viewerPacer) SetTargetBitrate(rate int) {
 	p.mu.Unlock()
 }
 
-func (p *viewerPacer) observeCongestion(congested bool) {
+func (p *viewerPacer) observeCongestion(congested bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	wasCongested := !p.congestedSince.IsZero() && time.Since(p.congestedSince) >= time.Second
 	if !congested {
 		p.congestedSince = time.Time{}
-	} else if p.congestedSince.IsZero() {
+		return wasCongested
+	}
+	if p.congestedSince.IsZero() {
 		p.congestedSince = time.Now()
 	}
+	nowCongested := time.Since(p.congestedSince) >= time.Second
+	return !wasCongested && nowCongested
 }
 
 func (p *viewerPacer) effectiveRateLocked() int {

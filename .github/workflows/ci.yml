@@ -46,3 +46,19 @@ jobs:
         with:
           name: standalone-binaries
           path: build/
+  windows-native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: npm ci
+      - run: npm run build
+      - run: node scripts/go.mjs vet -tags wails,desktop,production ./...
+      - run: node scripts/go.mjs test -tags wails,desktop,production ./...
+      - run: npm run build:wails

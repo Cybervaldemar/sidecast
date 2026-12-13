@@ -56,9 +56,10 @@ func TestBGRAtoNV12ColorsAndStride(t *testing.T) {
 	frame := screencapture.Frame{Pix: pixels, Width: width, Height: height, Stride: stride}
 	dst := make([]byte, width*height*3/2)
 	bgraToNV12(frame, dst, width, height)
-	want := []byte{82, 82, 41, 41, 82, 82, 41, 41, 91, 240, 240, 111}
+	// Expected BT.709 studio-range NV12 values for pure red (x<2) and pure blue (x>=2).
+	want := []byte{63, 63, 32, 32, 63, 63, 32, 32, 102, 240, 240, 118}
 	if !bytes.Equal(dst, want) {
-		t.Fatalf("NV12 colors or stride: got %v, want %v", dst, want)
+		t.Fatalf("NV12 BT.709 colors or stride: got %v, want %v", dst, want)
 	}
 }
 

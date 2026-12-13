@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/pion/webrtc/v4"
 )
 
 func TestTargetBitrateFollowsSlowestConnectedViewer(t *testing.T) {
@@ -40,6 +42,32 @@ func TestTargetBitrateFollowsSlowestConnectedViewer(t *testing.T) {
 	check(MaxVideoBitrate)
 	if _, err := hub.TargetBitrate("channel", "old"); !errors.Is(err, ErrOffline) {
 		t.Fatalf("stale publisher session accepted: %v", err)
+	}
+}
+
+func TestTargetBitrateOutlierFloorAndPreviewExclusion(t *testing.T) {
+	outlier := &viewerPacer{started: true, feedbackRate: 300_000, congestedSince: time.Now().Add(-2 * time.Second)}
+	preview := &viewerPacer{started: true, feedbackRate: 200_000, congestedSince: time.Now().Add(-2 * time.Second)}
+	session := &Session{
+		ID:              "live",
+		maxVideoBitrate: MaxVideoBitrate,
+		viewers:         map[string]*webrtc.PeerConnection{"preview": nil},
+		viewerPacers:    map[string]*viewerPacer{"preview": preview},
+		previewViewers:  map[string]bool{"preview": true},
+	}
+	hub := &Hub{sessions: map[string]*Session{"channel": session}, maxViewers: 1}
+	if status := hub.Status("channel"); status.Viewers != 0 {
+		t.Fatalf("preview viewer leaked into public viewer count: %d", status.Viewers)
+	}
+	if !hub.HasSubscribers("channel", "live") {
+		t.Fatal("HasSubscribers ignored active preview subscriber")
+	}
+	if got, err := hub.TargetBitrate("channel", "live"); err != nil || got != MaxVideoBitrate {
+		t.Fatalf("preview pacer throttled stream: %d, %v", got, err)
+	}
+	session.viewerPacers["outlier"] = outlier
+	if got, err := hub.TargetBitrate("channel", "live"); err != nil || got != MaxVideoBitrate/3 {
+		t.Fatalf("outlier viewer dropped bitrate below floor: got %d, want %d (%v)", got, MaxVideoBitrate/3, err)
 	}
 }
 

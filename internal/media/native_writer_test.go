@@ -11,12 +11,16 @@ import (
 )
 
 type testViewerWriter struct {
-	err     error
-	packets int
+	err           error
+	packets       int
+	lastTimestamp uint32
 }
 
-func (w *testViewerWriter) WriteRTP(_ *rtp.Header, payload []byte) (int, error) {
+func (w *testViewerWriter) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
 	w.packets++
+	if header != nil {
+		w.lastTimestamp = header.Timestamp
+	}
 	return len(payload), w.err
 }
 
@@ -73,5 +77,32 @@ func TestNativePublisherKeepsStreamingWhenViewerWriterCloses(t *testing.T) {
 	publisher.audio = audio
 	if err := publisher.WriteAudio([]byte{1, 2, 3}); err != nil {
 		t.Fatalf("closed viewer stopped audio: %v", err)
+	}
+}
+
+func TestNativeAudioReanchorsAfterSilenceGap(t *testing.T) {
+	audioCodec := webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, PayloadType: 111}
+	audio, err := webrtc.NewTrackLocalStaticRTP(audioCodec.RTPCodecCapability, "audio", "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &testViewerWriter{}
+	if _, err := audio.Bind(testViewerContext{id: "viewer", codec: audioCodec, writer: sink}); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &NativePublisher{audio: audio}
+	base := time.Unix(1000, 0)
+	_ = publisher.WriteAudioAt([]byte{1}, base)
+	if sink.lastTimestamp != 0 {
+		t.Fatalf("first audio timestamp = %d, want 0", sink.lastTimestamp)
+	}
+	_ = publisher.WriteAudioAt([]byte{1}, base.Add(20*time.Millisecond))
+	if sink.lastTimestamp != 960 {
+		t.Fatalf("second audio timestamp = %d, want 960", sink.lastTimestamp)
+	}
+	// Simulate 2 seconds of WASAPI loopback silence followed by new audio.
+	_ = publisher.WriteAudioAt([]byte{1}, base.Add(2*time.Second))
+	if sink.lastTimestamp != 96000 {
+		t.Fatalf("post-silence audio timestamp = %d, want 96000", sink.lastTimestamp)
 	}
 }

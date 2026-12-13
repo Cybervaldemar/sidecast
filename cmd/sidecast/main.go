@@ -84,6 +84,11 @@ func run() error {
 			return err
 		}
 	}
+	unlock, err := channels.LockDir(*data)
+	if err != nil {
+		return fmt.Errorf("lock channel storage %s: %w", *data, err)
+	}
+	defer unlock()
 	store, err := channels.Open(*data)
 	if err != nil {
 		return fmt.Errorf("open channel storage: %w", err)

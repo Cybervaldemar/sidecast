@@ -157,8 +157,8 @@ export function StreamSettings({
             </div>
             <p className="field-hint">
               {value.videoCodec === 'h265'
-                ? 'Экспериментальный H.265: просмотр через Chrome или Edge 136+ при поддержке HEVC устройством. Firefox и Safari не воспроизводят H.265 через WebRTC. Если аппаратный кодировщик недоступен, выберите H.264.'
-                : 'H.264 поддерживается большинством браузеров для просмотра через WebRTC.'}
+                ? 'H.265 даёт лучшее качество в динамике: просмотр через Chrome или Edge 136+ с поддержкой HEVC. Если аппаратный HEVC недоступен, включится H.264.'
+                : 'H.264 поддерживается большинством браузеров и устройств для просмотра через WebRTC.'}
             </p>
           </>
         )}
@@ -200,7 +200,7 @@ export function StreamSettings({
           />{' '}
           Передавать звук
         </label>
-        {!native && (
+        {(!native || value.sourceId.startsWith('window:')) && (
           <>
             <div className="setting-label" id="audio-source-label">
               <Volume2 size={15} /> Источник звука
@@ -227,8 +227,9 @@ export function StreamSettings({
         )}
         {native ? (
           <p className="field-hint">
-            Нативный захват передаёт общий звук основного устройства вывода Windows. Предпросмотр
-            открыт без звука.
+            {value.sourceId.startsWith('window:') && value.audioSource === 'window'
+              ? 'Изолирует звук только выбранного окна приложения (без голосов из Discord и системных уведомлений).'
+              : 'Передаёт общий звук основного устройства вывода Windows. Предпросмотр открыт без звука.'}
           </p>
         ) : (
           <p className="field-hint">

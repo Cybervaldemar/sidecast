@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mf "github.com/deploymenttheory/go-bindings-win32/bindings/win32/media/mediafoundation"
 	"github.com/go-mswin/screencapture"
 	"github.com/pion/webrtc/v4"
 	"github.com/thesyncim/govpx"
@@ -36,6 +38,7 @@ type captureStatus struct {
 	Bitrate       int     `json:"bitrate"`
 	TargetBitrate int     `json:"targetBitrate"`
 	Audio         bool    `json:"audio"`
+	AudioSource   string  `json:"audioSource,omitempty"`
 	Codec         string  `json:"codec"`
 	RateControl   string  `json:"rateControl"`
 	Error         string  `json:"error"`
@@ -48,12 +51,19 @@ type captureEncoderReady struct {
 	err                error
 }
 
+type captureTargetInfo struct {
+	kind   string
+	handle uintptr
+	width  int
+	height int
+}
+
 type captureSession struct {
 	nick, id        string
 	cancel          context.CancelFunc
 	done            chan struct{}
 	audioDone       chan struct{}
-	stream          *screencapture.Stream
+	target          captureTargetInfo
 	publisher       *media.NativePublisher
 	keyframe        atomic.Bool
 	audioError      atomic.Value
@@ -69,6 +79,7 @@ type captureSession struct {
 	started         time.Time
 	width, height   int
 	audio           bool
+	audioSource     string
 	codec           string
 	rateControl     string
 	requestedCodec  string
@@ -121,9 +132,80 @@ func (c *CaptureController) Sources() ([]captureSource, error) {
 	return result, nil
 }
 
-func (c *CaptureController) Start(nick, token, sourceID string, audio bool, codec string, bitrate int) (string, error) {
-	if codec != "h264" && !(experimentalHEVC && codec == "h265") {
+func resolveCaptureTarget(ctx context.Context, sourceID string) (captureTargetInfo, error) {
+	kind, raw, ok := strings.Cut(sourceID, ":")
+	if !ok {
+		return captureTargetInfo{}, errors.New("Выберите монитор или окно")
+	}
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return captureTargetInfo{}, errors.New("Недопустимый источник")
+	}
+	switch kind {
+	case "display":
+		displays, err := screencapture.Displays(ctx)
+		if err != nil {
+			return captureTargetInfo{}, err
+		}
+		for _, d := range displays {
+			if d.ID == id {
+				return captureTargetInfo{kind: "display", handle: uintptr(d.ID), width: d.PixelWidth, height: d.PixelHeight}, nil
+			}
+		}
+	case "window":
+		windows, err := screencapture.Windows(ctx)
+		if err != nil {
+			return captureTargetInfo{}, err
+		}
+		for _, w := range windows {
+			if w.ID == id {
+				return captureTargetInfo{kind: "window", handle: uintptr(w.ID), width: w.Bounds.W, height: w.Bounds.H}, nil
+			}
+		}
+	}
+	return captureTargetInfo{}, screencapture.ErrNotFound
+}
+
+func openFallbackCapture(ctx context.Context, target captureTargetInfo) (*screencapture.Stream, error) {
+	opt := screencapture.Options{FPS: desktopVideoFPS, QueueDepth: 3}
+	switch target.kind {
+	case "display":
+		displays, err := screencapture.Displays(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range displays {
+			if uintptr(d.ID) == target.handle {
+				return screencapture.CaptureDisplay(ctx, d, opt)
+			}
+		}
+	case "window":
+		opt.ShowsCursor = true
+		windows, err := screencapture.Windows(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range windows {
+			if uintptr(w.ID) == target.handle {
+				return screencapture.CaptureWindow(ctx, w, opt)
+			}
+		}
+	}
+	return nil, screencapture.ErrNotFound
+}
+
+func (c *CaptureController) Start(nick, token, sourceID string, audio bool, audioSource string, codec string, bitrate int) (string, error) {
+	if codec == "" {
+		codec = "h265"
+	}
+	if codec != "h264" && codec != "h265" {
 		return "", errors.New("Неподдерживаемый видеокодек")
+	}
+	if audioSource == "" {
+		audioSource = "system"
+	}
+	if audioSource != "window" && audioSource != "system" {
+		return "", errors.New("Неподдерживаемый источник звука")
 	}
 	if !media.ValidVideoBitrate(bitrate) {
 		return "", errors.New("Выберите битрейт от 10 до 30 Мбит/с с шагом 5")
@@ -136,23 +218,36 @@ func (c *CaptureController) Start(nick, token, sourceID string, audio bool, code
 	if c.active != nil {
 		return "", media.ErrBusy
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	stream, err := openCapture(ctx, sourceID)
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 3*time.Second)
+	target, err := resolveCaptureTarget(probeCtx, sourceID)
+	cancelProbe()
 	if err != nil {
-		cancel()
 		return "", err
 	}
-	width, height := stream.Options().Width, stream.Options().Height
-	// Video codecs use 4:2:0 chroma. Crop a possible one-pixel edge from
-	// windows with odd client dimensions instead of feeding an odd frame.
-	width &^= 1
-	height &^= 1
+	if target.kind != "window" {
+		audioSource = "system"
+	}
+	width := target.width &^ 1
+	height := target.height &^ 1
 	if width < 2 || height < 2 {
-		_ = stream.Close()
-		cancel()
 		return "", errors.New("Источник не возвращает кадры")
 	}
-	s := &captureSession{nick: nick, id: channels.Token(), cancel: cancel, done: make(chan struct{}), audioDone: make(chan struct{}), stream: stream, started: time.Now(), width: width, height: height, audio: audio, requestedCodec: codec, maxVideoBitrate: bitrate}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &captureSession{
+		nick:            nick,
+		id:              channels.Token(),
+		cancel:          cancel,
+		done:            make(chan struct{}),
+		audioDone:       make(chan struct{}),
+		target:          target,
+		started:         time.Now(),
+		width:           width,
+		height:          height,
+		audio:           audio,
+		audioSource:     audioSource,
+		requestedCodec:  codec,
+		maxVideoBitrate: bitrate,
+	}
 	s.targetBitrate.Store(int64(bitrate))
 	s.statsAt = s.started
 	ready := make(chan captureEncoderReady, 1)
@@ -169,25 +264,31 @@ func (c *CaptureController) Start(nick, token, sourceID string, audio bool, code
 	publisher, err := c.hub.PublishNative(nick, s.id, audio, func() { s.keyframe.Store(true) }, bitrate, encoder.codec)
 	if err != nil {
 		cancel()
+		<-s.done
 		return "", err
 	}
 	s.publisher = publisher
 	c.active = s
 	c.lastError = ""
 	if audio {
-		ready := make(chan error, 1)
+		audioReady := make(chan error, 1)
+		var hwnd uintptr
+		if target.kind == "window" {
+			hwnd = target.handle
+		}
 		go func() {
 			defer close(s.audioDone)
-			err := runLoopback(ctx, ready, publisher.WriteAudio)
+			err := runAudioCapture(ctx, s.audioSource, hwnd, audioReady, publisher.WriteAudioAt)
 			if err != nil && ctx.Err() == nil {
-				s.audioError.Store(fmt.Sprintf("Звук ПК: %v", err))
-				s.cancel()
+				log.Printf("audio stream stopped: %v", err)
+				s.audioError.Store(fmt.Sprintf("Звук: %v", err))
 			}
 		}()
-		if err := <-ready; err != nil {
+		if err := <-audioReady; err != nil {
 			c.active = nil
 			cancel()
 			<-s.audioDone
+			<-s.done
 			publisher.Close()
 			return "", fmt.Errorf("Звук ПК: %w", err)
 		}
@@ -198,66 +299,97 @@ func (c *CaptureController) Start(nick, token, sourceID string, audio bool, code
 	return s.id, nil
 }
 
-func openCapture(ctx context.Context, sourceID string) (*screencapture.Stream, error) {
-	kind, raw, ok := strings.Cut(sourceID, ":")
-	if !ok {
-		return nil, errors.New("Выберите монитор или окно")
-	}
-	id, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
-		return nil, errors.New("Недопустимый источник")
-	}
-	opt := screencapture.Options{FPS: desktopVideoFPS, QueueDepth: 3}
-	switch kind {
-	case "display":
-		displays, err := screencapture.Displays(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, d := range displays {
-			if d.ID == id {
-				return screencapture.CaptureDisplay(ctx, d, opt)
-			}
-		}
-	case "window":
-		windows, err := screencapture.Windows(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, w := range windows {
-			if w.ID == id {
-				return screencapture.CaptureWindow(ctx, w, opt)
-			}
-		}
-	}
-	return nil, screencapture.ErrNotFound
-}
-
 func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, ready chan<- captureEncoderReady, proceed <-chan struct{}) {
 	defer close(s.done)
-	defer s.stream.Close()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	var hardware *hardwareH264Encoder
-	var hardwareErr error
-	codec := webrtc.MimeTypeH264
-	if s.requestedCodec == "h265" {
-		hardware, hardwareErr = openHardwareH265(s.width, s.height, desktopVideoFPS, s.maxVideoBitrate)
-		if hardwareErr != nil {
-			ready <- captureEncoderReady{err: fmt.Errorf("Аппаратный H.265 недоступен: %w. Выберите H.264 в студии", hardwareErr)}
+
+	// Try opening the end-to-end GPU pipeline (WGC + D3D11 VideoProcessor + DXGI MFT).
+	var gpuPipeline *d3d11VideoPipeline
+	var wgc *wgcStream
+	var fallbackStream *screencapture.Stream
+
+	if pipeline, err := newD3D11VideoPipeline(s.width, s.height, desktopVideoFPS); err == nil {
+		if stream, wgcErr := openWGCCapture(s.target.kind, s.target.handle, pipeline); wgcErr == nil {
+			gpuPipeline = pipeline
+			wgc = stream
+		} else {
+			log.Printf("WGC capture unavailable for %s (%v); falling back to DXGI/GDI", s.target.kind, wgcErr)
+			pipeline.Close()
+		}
+	} else {
+		log.Printf("D3D11 video pipeline unavailable (%v); falling back to CPU conversion", err)
+	}
+
+	if wgc == nil {
+		stream, err := openFallbackCapture(ctx, s.target)
+		if err != nil {
+			ready <- captureEncoderReady{err: err}
 			return
 		}
-		codec = webrtc.MimeTypeH265
-	} else {
-		hardware, hardwareErr = openHardwareH264(s.width, s.height, desktopVideoFPS, s.maxVideoBitrate)
+		fallbackStream = stream
 	}
+	defer func() {
+		if wgc != nil {
+			wgc.Close()
+		}
+		if fallbackStream != nil {
+			_ = fallbackStream.Close()
+		}
+		if gpuPipeline != nil {
+			gpuPipeline.Close()
+		}
+	}()
+
+	var dxgiMgr *mf.IMFDXGIDeviceManager
+	if gpuPipeline != nil {
+		dxgiMgr = gpuPipeline.dxgiManager
+	}
+
+	var hardware *hardwareH264Encoder
+	var hardwareErr error
+	codec := webrtc.MimeTypeH265
+	if s.requestedCodec == "h265" {
+		hardware, hardwareErr = openHardwareVideoWithD3D(h265Codec, s.width, s.height, desktopVideoFPS, s.maxVideoBitrate, dxgiMgr)
+		if hardwareErr != nil {
+			log.Printf("hardware H.265 unavailable (%v); automatically falling back to H.264", hardwareErr)
+			codec = webrtc.MimeTypeH264
+			hardware, hardwareErr = openHardwareVideoWithD3D(h264Codec, s.width, s.height, desktopVideoFPS, s.maxVideoBitrate, dxgiMgr)
+		}
+	} else {
+		codec = webrtc.MimeTypeH264
+		hardware, hardwareErr = openHardwareVideoWithD3D(h264Codec, s.width, s.height, desktopVideoFPS, s.maxVideoBitrate, dxgiMgr)
+	}
+
 	rateControl := "CBR"
 	if hardwareErr != nil {
 		codec = webrtc.MimeTypeVP8
+		// Software VP8 needs CPU frames: switch to fallback capture if WGC was opened.
+		if fallbackStream == nil {
+			stream, err := openFallbackCapture(ctx, s.target)
+			if err != nil {
+				ready <- captureEncoderReady{err: err}
+				return
+			}
+			fallbackStream = stream
+			if wgc != nil {
+				wgc.Close()
+				wgc = nil
+			}
+		}
 	} else {
 		defer hardware.Close()
 		rateControl = hardware.rateControl
+		// If the vendor MFT rejected D3D11 surfaces, fall back to CPU capture frames.
+		if wgc != nil && !hardware.d3dAware {
+			if stream, err := openFallbackCapture(ctx, s.target); err == nil {
+				fallbackStream = stream
+				wgc.Close()
+				wgc = nil
+			}
+		}
 	}
+
 	ready <- captureEncoderReady{codec: codec, rateControl: rateControl}
 	select {
 	case <-proceed:
@@ -281,16 +413,180 @@ func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, rea
 		}
 		c.mu.Unlock()
 	}()
-	if hardware != nil {
-		failed = c.runHardwareVideo(ctx, s, hardware)
+	if hardware != nil && wgc != nil && gpuPipeline != nil && hardware.d3dAware {
+		failed = c.runGPUHardwareVideo(ctx, s, wgc, gpuPipeline, hardware)
+	} else if hardware != nil {
+		failed = c.runCPUHardwareVideo(ctx, s, fallbackStream, hardware)
 	} else {
-		failed = c.runSoftwareVideo(ctx, s)
+		failed = c.runSoftwareVideo(ctx, s, fallbackStream)
 	}
 	s.cancel()
 }
 
-func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSession) error {
-	encoder, err := govpx.NewVP8Encoder(govpx.EncoderOptions{Width: s.width, Height: s.height, FPS: desktopVideoFPS, TimebaseNum: 1, TimebaseDen: 1_000_000, Threads: 1, RateControlMode: govpx.RateControlCBR, TargetBitrateKbps: s.maxVideoBitrate / 1000, MaxBitrateKbps: s.maxVideoBitrate / 1000, Deadline: govpx.DeadlineRealtime, CpuUsed: 8, KeyFrameInterval: desktopVideoFPS, ErrorResilient: true, ScreenContentMode: 1})
+func (c *CaptureController) shouldEncodeFrame(s *captureSession, wasSubscribed *bool, lastIdleEncode *time.Time) bool {
+	subscribed := c.hub.HasSubscribers(s.nick, s.id)
+	if subscribed {
+		if !*wasSubscribed {
+			*wasSubscribed = true
+			s.keyframe.Store(true)
+		}
+		return true
+	}
+	*wasSubscribed = false
+	if time.Since(*lastIdleEncode) >= 2*time.Second {
+		*lastIdleEncode = time.Now()
+		return true
+	}
+	return false
+}
+
+func (c *CaptureController) runGPUHardwareVideo(ctx context.Context, s *captureSession, wgc *wgcStream, pipeline *d3d11VideoPipeline, encoder *hardwareH264Encoder) error {
+	currentTarget := s.maxVideoBitrate
+	var lastTarget time.Time
+	wasSubscribed := true
+	lastIdleEncode := time.Now()
+
+	for ctx.Err() == nil && s.publisher.Active() {
+		waitTimeout := 25 * time.Millisecond
+		if encoder.inFlight > 0 {
+			waitTimeout = 2 * time.Millisecond
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		captured, err := wgc.WaitFrame(waitCtx)
+		cancel()
+		if err != nil && !errors.Is(err, errNoWGCFrame) {
+			if ctx.Err() == nil {
+				return err
+			}
+			break
+		}
+
+		if time.Since(lastTarget) >= 2*time.Second {
+			if target, err := c.hub.TargetBitrate(s.nick, s.id); err == nil && target != currentTarget {
+				if encoder.SetBitrate(target) == nil {
+					currentTarget = target
+					s.targetBitrate.Store(int64(target))
+				}
+			}
+			lastTarget = time.Now()
+		}
+
+		output, canWrite, prepErr := encoder.PrepareInput()
+		if prepErr != nil {
+			if captured != nil {
+				captured.Release()
+			}
+			return fmt.Errorf("Кодирование %s: %w", encoder.codecName, prepErr)
+		}
+
+		if captured != nil {
+			if canWrite && c.shouldEncodeFrame(s, &wasSubscribed, &lastIdleEncode) {
+				if s.keyframe.Swap(false) {
+					_ = encoder.ForceKeyframe()
+				}
+				sampleTime, sampleDuration := encoder.sampleTiming(captured.at)
+				sample, convErr := pipeline.ConvertToNV12Sample(captured.texture, sampleTime, sampleDuration)
+				captured.Release()
+				if convErr != nil {
+					return fmt.Errorf("GPU конверсия кадра: %w", convErr)
+				}
+				more, subErr := encoder.SubmitSample(sample)
+				sample.Release()
+				if subErr != nil {
+					return fmt.Errorf("Кодирование %s: %w", encoder.codecName, subErr)
+				}
+				output = append(output, more...)
+			} else {
+				captured.Release()
+			}
+		}
+
+		for _, encoded := range output {
+			if err := s.publisher.WriteVideo(encoded.Data, encoded.At); err != nil {
+				return err
+			}
+			s.frames.Add(1)
+			s.bytes.Add(uint64(len(encoded.Data)))
+		}
+	}
+	return nil
+}
+
+func (c *CaptureController) runCPUHardwareVideo(ctx context.Context, s *captureSession, stream *screencapture.Stream, encoder *hardwareH264Encoder) error {
+	nv12 := make([]byte, s.width*s.height*3/2)
+	currentTarget := s.maxVideoBitrate
+	var lastTarget time.Time
+	wasSubscribed := true
+	lastIdleEncode := time.Now()
+
+	for ctx.Err() == nil && s.publisher.Active() {
+		waitTimeout := 25 * time.Millisecond
+		if encoder.inFlight > 0 {
+			waitTimeout = 2 * time.Millisecond
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		frame, err := stream.WaitFrame(waitCtx)
+		cancel()
+		if err != nil && !errors.Is(err, screencapture.ErrNoFrame) {
+			if ctx.Err() == nil {
+				return err
+			}
+			break
+		}
+		var input []byte
+		var at time.Time
+		if err == nil && frame.Valid() && c.shouldEncodeFrame(s, &wasSubscribed, &lastIdleEncode) {
+			if frame.Width < s.width || frame.Height < s.height {
+				return errors.New("Размер кадра стал меньше выбранного источника. Запустите эфир снова")
+			}
+			bgraToNV12(frame, nv12, s.width, s.height)
+			input, at = nv12, frame.At
+			if s.keyframe.Swap(false) {
+				_ = encoder.ForceKeyframe()
+			}
+		}
+		if time.Since(lastTarget) >= 2*time.Second {
+			if target, err := c.hub.TargetBitrate(s.nick, s.id); err == nil && target != currentTarget {
+				if encoder.SetBitrate(target) == nil {
+					currentTarget = target
+					s.targetBitrate.Store(int64(target))
+				}
+			}
+			lastTarget = time.Now()
+		}
+		output, err := encoder.Poll(input, at)
+		if err != nil {
+			return fmt.Errorf("Кодирование %s: %w", encoder.codecName, err)
+		}
+		for _, encoded := range output {
+			if err := s.publisher.WriteVideo(encoded.Data, encoded.At); err != nil {
+				return err
+			}
+			s.frames.Add(1)
+			s.bytes.Add(uint64(len(encoded.Data)))
+		}
+	}
+	return nil
+}
+
+func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSession, stream *screencapture.Stream) error {
+	threads := min(8, max(2, runtime.NumCPU()/2))
+	encoder, err := govpx.NewVP8Encoder(govpx.EncoderOptions{
+		Width:             s.width,
+		Height:            s.height,
+		FPS:               desktopVideoFPS,
+		TimebaseNum:       1,
+		TimebaseDen:       1_000_000,
+		Threads:           threads,
+		RateControlMode:   govpx.RateControlCBR,
+		TargetBitrateKbps: s.maxVideoBitrate / 1000,
+		MaxBitrateKbps:    s.maxVideoBitrate / 1000,
+		Deadline:          govpx.DeadlineRealtime,
+		CpuUsed:           8,
+		KeyFrameInterval:  desktopVideoFPS,
+		ErrorResilient:    true,
+		ScreenContentMode: 1,
+	})
 	if err != nil {
 		return fmt.Errorf("Кодировщик VP8: %w", err)
 	}
@@ -300,9 +596,12 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 	var first, previous time.Time
 	var lastTarget time.Time
 	currentTarget := s.maxVideoBitrate
+	wasSubscribed := true
+	lastIdleEncode := time.Now()
+
 	for ctx.Err() == nil && s.publisher.Active() {
 		waitCtx, cancel := context.WithTimeout(ctx, time.Second)
-		frame, err := s.stream.WaitFrame(waitCtx)
+		frame, err := stream.WaitFrame(waitCtx)
 		cancel()
 		if errors.Is(err, screencapture.ErrNoFrame) {
 			continue
@@ -313,7 +612,7 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 			}
 			break
 		}
-		if !frame.Valid() {
+		if !frame.Valid() || !c.shouldEncodeFrame(s, &wasSubscribed, &lastIdleEncode) {
 			continue
 		}
 		if frame.Width < s.width || frame.Height < s.height {
@@ -359,56 +658,6 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 	return nil
 }
 
-func (c *CaptureController) runHardwareVideo(ctx context.Context, s *captureSession, encoder *hardwareH264Encoder) error {
-	nv12 := make([]byte, s.width*s.height*3/2)
-	currentTarget := s.maxVideoBitrate
-	var lastTarget time.Time
-	for ctx.Err() == nil && s.publisher.Active() {
-		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Millisecond)
-		frame, err := s.stream.WaitFrame(waitCtx)
-		cancel()
-		if err != nil && !errors.Is(err, screencapture.ErrNoFrame) {
-			if ctx.Err() == nil {
-				return err
-			}
-			break
-		}
-		var input []byte
-		var at time.Time
-		if err == nil && frame.Valid() {
-			if frame.Width < s.width || frame.Height < s.height {
-				return errors.New("Размер кадра стал меньше выбранного источника. Запустите эфир снова")
-			}
-			bgraToNV12(frame, nv12, s.width, s.height)
-			input, at = nv12, frame.At
-			if s.keyframe.Swap(false) {
-				_ = encoder.ForceKeyframe()
-			}
-		}
-		if time.Since(lastTarget) >= 2*time.Second {
-			if target, err := c.hub.TargetBitrate(s.nick, s.id); err == nil && target != currentTarget {
-				if encoder.SetBitrate(target) == nil {
-					currentTarget = target
-					s.targetBitrate.Store(int64(target))
-				}
-			}
-			lastTarget = time.Now()
-		}
-		output, err := encoder.Poll(input, at)
-		if err != nil {
-			return fmt.Errorf("Кодирование H.264: %w", err)
-		}
-		for _, encoded := range output {
-			if err := s.publisher.WriteVideo(encoded.Data, encoded.At); err != nil {
-				return err
-			}
-			s.frames.Add(1)
-			s.bytes.Add(uint64(len(encoded.Data)))
-		}
-	}
-	return nil
-}
-
 func (c *CaptureController) Stop() {
 	c.mu.Lock()
 	s := c.active
@@ -445,5 +694,16 @@ func (c *CaptureController) Status() captureStatus {
 	}
 	fps, bitrate := s.statsFPS, s.statsBitrate
 	s.statsMu.Unlock()
-	return captureStatus{SessionID: s.id, FPS: fps, Width: s.width, Height: s.height, Bitrate: bitrate, TargetBitrate: int(s.targetBitrate.Load()), Audio: s.audio, Codec: s.codec, RateControl: s.rateControl}
+	return captureStatus{
+		SessionID:     s.id,
+		FPS:           fps,
+		Width:         s.width,
+		Height:        s.height,
+		Bitrate:       bitrate,
+		TargetBitrate: int(s.targetBitrate.Load()),
+		Audio:         s.audio,
+		AudioSource:   s.audioSource,
+		Codec:         s.codec,
+		RateControl:   s.rateControl,
+	}
 }

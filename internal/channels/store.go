@@ -94,14 +94,38 @@ func (s *Store) Claim(nickname, token string) (string, error) {
 	s.owners[nickname] = digest(token)
 	b, err := json.MarshalIndent(s.owners, "", "  ")
 	if err == nil {
-		err = os.WriteFile(s.path+".tmp", b, 0600)
-	}
-	if err == nil {
-		err = os.Rename(s.path+".tmp", s.path)
+		err = writeAtomic(s.path, b)
 	}
 	if err != nil {
 		delete(s.owners, nickname)
 		return "", err
 	}
 	return token, nil
+}
+
+func writeAtomic(target string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(target), ".channels-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := file.Name()
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, target); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return nil
 }

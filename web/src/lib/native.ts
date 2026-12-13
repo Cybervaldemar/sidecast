@@ -14,6 +14,7 @@ export interface NativeStatus {
   bitrate: number;
   targetBitrate: number;
   audio: boolean;
+  audioSource?: string;
   codec: string;
   rateControl: string;
   error: string;
@@ -26,6 +27,7 @@ interface NativeCapture {
     token: string,
     sourceId: string,
     audio: boolean,
+    audioSource: 'window' | 'system',
     codec: 'h265' | 'h264',
     bitrate: number,
   ): Promise<string>;
