@@ -149,7 +149,7 @@ func TestViewerRepairsPacketAfterLargeFrameBurst(t *testing.T) {
 			}
 		}
 	}()
-	answer, err := hub.Publish(context.Background(), "burst", "session", false, testOffer(t, publisher))
+	answer, err := hub.Publish(context.Background(), "burst", "session", false, DefaultVideoBitrate, testOffer(t, publisher))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -82,7 +82,7 @@ func TestViewerNACKAndDemandDrivenKeyframes(t *testing.T) {
 			}
 		}
 	}()
-	answer, err := hub.Publish(context.Background(), "test", "stream", false, testOffer(t, publisher))
+	answer, err := hub.Publish(context.Background(), "test", "stream", false, DefaultVideoBitrate, testOffer(t, publisher))
 	if err != nil {
 		t.Fatal(err)
 	}

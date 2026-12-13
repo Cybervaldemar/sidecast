@@ -22,3 +22,8 @@ export function loadIdentity(): Identity | null {
 export function saveIdentity(identity: Identity) {
   localStorage.setItem(key, JSON.stringify(identity));
 }
+
+export function clearIdentity() {
+  localStorage.removeItem(key);
+  localStorage.removeItem(legacyKey);
+}

@@ -63,7 +63,7 @@ func TestForwardingRestartAndSessionIsolation(t *testing.T) {
 				}
 			}
 		}()
-		answer, err := hub.Publish(context.Background(), "cyber", session, false, testOffer(t, publisher))
+		answer, err := hub.Publish(context.Background(), "cyber", session, false, DefaultVideoBitrate, testOffer(t, publisher))
 		if err != nil {
 			t.Fatal(err)
 		}

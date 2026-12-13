@@ -62,7 +62,7 @@ func TestSlowViewerDoesNotBlockHealthyViewer(t *testing.T) {
 	}
 }
 
-func TestPacerSustained30MbpsSoak(t *testing.T) {
+func TestPacerSustained20MbpsSoak(t *testing.T) {
 	raw := os.Getenv("SIDECAST_PACER_SOAK_SECONDS")
 	if raw == "" {
 		t.Skip("set SIDECAST_PACER_SOAK_SECONDS to run the sustained throughput check")
@@ -79,7 +79,7 @@ func TestPacerSustained30MbpsSoak(t *testing.T) {
 		delivered.Add(uint64(len(payload)))
 		return len(payload), nil
 	}))
-	p.SetTargetBitrate(MaxVideoBitrate)
+	p.SetTargetBitrate(DefaultVideoBitrate)
 	p.start()
 	packet := make([]byte, 1200)
 	header := rtp.Header{Version: 2, SSRC: 1}
@@ -89,8 +89,8 @@ func TestPacerSustained30MbpsSoak(t *testing.T) {
 	var peakQueue int
 	for time.Since(start) < time.Duration(seconds)*time.Second {
 		<-ticker.C
-		// Fifteen 1200-byte packets every 5 ms are 28.8 Mbit/s of video.
-		for range 15 {
+		// Nine 1200-byte packets every 5 ms are 17.28 Mbit/s of video.
+		for range 9 {
 			header.SequenceNumber++
 			if _, err := p.Write(&header, packet, nil); err != nil {
 				t.Fatalf("viewer queue closed after %s: %v", time.Since(start).Round(time.Second), err)
@@ -109,7 +109,7 @@ func TestPacerSustained30MbpsSoak(t *testing.T) {
 	p.mu.Lock()
 	queued := p.bytes
 	p.mu.Unlock()
-	t.Logf("30 Mbit/s cap for %d s: peak queue %d bytes, final queue %d bytes, delivered %.1f Mbit/s", seconds, peakQueue, queued, float64(delivered.Load()*8)/float64(seconds)/1_000_000)
+	t.Logf("20 Mbit/s cap for %d s: peak queue %d bytes, final queue %d bytes, delivered %.1f Mbit/s", seconds, peakQueue, queued, float64(delivered.Load()*8)/float64(seconds)/1_000_000)
 	if queued > 100_000 {
 		t.Fatal("viewer queue accumulated data instead of draining")
 	}

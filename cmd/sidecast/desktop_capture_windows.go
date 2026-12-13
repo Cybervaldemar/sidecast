@@ -49,29 +49,30 @@ type captureEncoderReady struct {
 }
 
 type captureSession struct {
-	nick, id       string
-	cancel         context.CancelFunc
-	done           chan struct{}
-	audioDone      chan struct{}
-	stream         *screencapture.Stream
-	publisher      *media.NativePublisher
-	keyframe       atomic.Bool
-	audioError     atomic.Value
-	frames         atomic.Uint64
-	bytes          atomic.Uint64
-	targetBitrate  atomic.Int64
-	statsMu        sync.Mutex
-	statsAt        time.Time
-	statsFrames    uint64
-	statsBytes     uint64
-	statsFPS       float64
-	statsBitrate   int
-	started        time.Time
-	width, height  int
-	audio          bool
-	codec          string
-	rateControl    string
-	requestedCodec string
+	nick, id        string
+	cancel          context.CancelFunc
+	done            chan struct{}
+	audioDone       chan struct{}
+	stream          *screencapture.Stream
+	publisher       *media.NativePublisher
+	keyframe        atomic.Bool
+	audioError      atomic.Value
+	frames          atomic.Uint64
+	bytes           atomic.Uint64
+	targetBitrate   atomic.Int64
+	statsMu         sync.Mutex
+	statsAt         time.Time
+	statsFrames     uint64
+	statsBytes      uint64
+	statsFPS        float64
+	statsBitrate    int
+	started         time.Time
+	width, height   int
+	audio           bool
+	codec           string
+	rateControl     string
+	requestedCodec  string
+	maxVideoBitrate int
 }
 
 type CaptureController struct {
@@ -120,9 +121,12 @@ func (c *CaptureController) Sources() ([]captureSource, error) {
 	return result, nil
 }
 
-func (c *CaptureController) Start(nick, token, sourceID string, audio bool, codec string) (string, error) {
+func (c *CaptureController) Start(nick, token, sourceID string, audio bool, codec string, bitrate int) (string, error) {
 	if codec != "h264" && !(experimentalHEVC && codec == "h265") {
 		return "", errors.New("Неподдерживаемый видеокодек")
+	}
+	if !media.ValidVideoBitrate(bitrate) {
+		return "", errors.New("Выберите битрейт от 10 до 30 Мбит/с с шагом 5")
 	}
 	if !c.store.Owns(nick, token) {
 		return "", errors.New("Нет доступа к каналу")
@@ -148,8 +152,8 @@ func (c *CaptureController) Start(nick, token, sourceID string, audio bool, code
 		cancel()
 		return "", errors.New("Источник не возвращает кадры")
 	}
-	s := &captureSession{nick: nick, id: channels.Token(), cancel: cancel, done: make(chan struct{}), audioDone: make(chan struct{}), stream: stream, started: time.Now(), width: width, height: height, audio: audio, requestedCodec: codec}
-	s.targetBitrate.Store(media.MaxVideoBitrate)
+	s := &captureSession{nick: nick, id: channels.Token(), cancel: cancel, done: make(chan struct{}), audioDone: make(chan struct{}), stream: stream, started: time.Now(), width: width, height: height, audio: audio, requestedCodec: codec, maxVideoBitrate: bitrate}
+	s.targetBitrate.Store(int64(bitrate))
 	s.statsAt = s.started
 	ready := make(chan captureEncoderReady, 1)
 	proceed := make(chan struct{})
@@ -162,7 +166,7 @@ func (c *CaptureController) Start(nick, token, sourceID string, audio bool, code
 	}
 	s.codec = encoder.codec
 	s.rateControl = encoder.rateControl
-	publisher, err := c.hub.PublishNative(nick, s.id, audio, func() { s.keyframe.Store(true) }, encoder.codec)
+	publisher, err := c.hub.PublishNative(nick, s.id, audio, func() { s.keyframe.Store(true) }, bitrate, encoder.codec)
 	if err != nil {
 		cancel()
 		return "", err
@@ -238,14 +242,14 @@ func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, rea
 	var hardwareErr error
 	codec := webrtc.MimeTypeH264
 	if s.requestedCodec == "h265" {
-		hardware, hardwareErr = openHardwareH265(s.width, s.height, desktopVideoFPS, media.MaxVideoBitrate)
+		hardware, hardwareErr = openHardwareH265(s.width, s.height, desktopVideoFPS, s.maxVideoBitrate)
 		if hardwareErr != nil {
 			ready <- captureEncoderReady{err: fmt.Errorf("Аппаратный H.265 недоступен: %w. Выберите H.264 в студии", hardwareErr)}
 			return
 		}
 		codec = webrtc.MimeTypeH265
 	} else {
-		hardware, hardwareErr = openHardwareH264(s.width, s.height, desktopVideoFPS, media.MaxVideoBitrate)
+		hardware, hardwareErr = openHardwareH264(s.width, s.height, desktopVideoFPS, s.maxVideoBitrate)
 	}
 	rateControl := "CBR"
 	if hardwareErr != nil {
@@ -286,7 +290,7 @@ func (c *CaptureController) runVideo(ctx context.Context, s *captureSession, rea
 }
 
 func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSession) error {
-	encoder, err := govpx.NewVP8Encoder(govpx.EncoderOptions{Width: s.width, Height: s.height, FPS: desktopVideoFPS, TimebaseNum: 1, TimebaseDen: 1_000_000, Threads: 1, RateControlMode: govpx.RateControlCBR, TargetBitrateKbps: media.MaxVideoBitrate / 1000, MaxBitrateKbps: media.MaxVideoBitrate / 1000, Deadline: govpx.DeadlineRealtime, CpuUsed: 8, KeyFrameInterval: desktopVideoFPS, ErrorResilient: true, ScreenContentMode: 1})
+	encoder, err := govpx.NewVP8Encoder(govpx.EncoderOptions{Width: s.width, Height: s.height, FPS: desktopVideoFPS, TimebaseNum: 1, TimebaseDen: 1_000_000, Threads: 1, RateControlMode: govpx.RateControlCBR, TargetBitrateKbps: s.maxVideoBitrate / 1000, MaxBitrateKbps: s.maxVideoBitrate / 1000, Deadline: govpx.DeadlineRealtime, CpuUsed: 8, KeyFrameInterval: desktopVideoFPS, ErrorResilient: true, ScreenContentMode: 1})
 	if err != nil {
 		return fmt.Errorf("Кодировщик VP8: %w", err)
 	}
@@ -295,7 +299,7 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 	encoded := make([]byte, max(4*1024*1024, s.width*s.height*2))
 	var first, previous time.Time
 	var lastTarget time.Time
-	currentTarget := media.MaxVideoBitrate
+	currentTarget := s.maxVideoBitrate
 	for ctx.Err() == nil && s.publisher.Active() {
 		waitCtx, cancel := context.WithTimeout(ctx, time.Second)
 		frame, err := s.stream.WaitFrame(waitCtx)
@@ -357,7 +361,7 @@ func (c *CaptureController) runSoftwareVideo(ctx context.Context, s *captureSess
 
 func (c *CaptureController) runHardwareVideo(ctx context.Context, s *captureSession, encoder *hardwareH264Encoder) error {
 	nv12 := make([]byte, s.width*s.height*3/2)
-	currentTarget := media.MaxVideoBitrate
+	currentTarget := s.maxVideoBitrate
 	var lastTarget time.Time
 	for ctx.Err() == nil && s.publisher.Active() {
 		waitCtx, cancel := context.WithTimeout(ctx, 5*time.Millisecond)

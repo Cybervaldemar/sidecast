@@ -50,6 +50,7 @@ func TestChannelAPIAndPrivateFiles(t *testing.T) {
 		{"PUT", "/api/channels/cyber", "", "", "", 409},
 		{"PUT", "/api/channels/cyber", identity.Token, "", "", 200},
 		{"POST", "/api/channels/cyber/publish", "wrong", "", `{}`, 403},
+		{"POST", "/api/channels/cyber/publish", identity.Token, "", `{"videoBitrate":12000000}`, 400},
 		{"DELETE", "/api/channels/cyber/publish/stale", "wrong", "", "", 403},
 		{"DELETE", "/api/channels/cyber/publish/stale", identity.Token, "", "", 204},
 		{"PUT", "/api/channels/other", "", "https://evil.example", "", 403},

@@ -102,6 +102,7 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
           settings.sourceId,
           settings.includeAudio,
           config.experimentalHEVC ? settings.videoCodec : 'h264',
+          settings.videoBitrate * 1_000_000,
         );
         if (revision !== generation.current) {
           await native.Stop();
@@ -161,7 +162,11 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
         `${channelPath(identity.nickname)}/publish`,
         {
           method: 'POST',
-          body: JSON.stringify({ description, audio: media.getAudioTracks().length > 0 }),
+          body: JSON.stringify({
+            description,
+            audio: media.getAudioTracks().length > 0,
+            videoBitrate: settings.videoBitrate * 1_000_000,
+          }),
         },
         identity.token,
       );
@@ -181,7 +186,7 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
       await peer.setRemoteDescription(result.description);
       const publishing = current;
       if (!publishing) return;
-      publishing.videoBitrate = config.maxVideoBitrate;
+      publishing.videoBitrate = settings.videoBitrate * 1_000_000;
       await tune(peer, settings, publishing.videoBitrate);
 
       const refreshTarget = async () => {
@@ -196,14 +201,15 @@ export function usePublisher(identity: Identity | null, config: ServerConfig | n
           );
           if (active.current !== publishing || !Number.isFinite(bitrate) || bitrate < 500_000)
             return;
+          const capped = Math.min(bitrate, settings.videoBitrate * 1_000_000);
           if (
-            Math.abs(bitrate - (publishing.videoBitrate ?? 0)) <
+            Math.abs(capped - (publishing.videoBitrate ?? 0)) <
             (publishing.videoBitrate ?? 0) * 0.1
           )
             return;
 
-          await tune(peer, settings, bitrate);
-          publishing.videoBitrate = bitrate;
+          await tune(peer, settings, capped);
+          publishing.videoBitrate = capped;
         } catch {
           // The sender's own WebRTC congestion control remains active.
         } finally {

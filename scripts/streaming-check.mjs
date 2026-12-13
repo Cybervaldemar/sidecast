@@ -17,14 +17,18 @@ const loss = Number(process.env.SIDECAST_PACKET_LOSS || 0.5);
 const width = Number(process.env.SIDECAST_TEST_WIDTH || 2560);
 const height = Number(process.env.SIDECAST_TEST_HEIGHT || 1440);
 const videoPriority = process.env.SIDECAST_VIDEO_PRIORITY || 'resolution';
+const bitrates = (process.env.SIDECAST_TEST_BITRATES || '20').split(',').map(Number);
 if (!Number.isFinite(seconds) || seconds < 3)
   throw new Error('SIDECAST_TEST_SECONDS must be at least 3');
 if (!['resolution', 'motion'].includes(videoPriority))
   throw new Error('Invalid SIDECAST_VIDEO_PRIORITY');
+if (!bitrates.length || bitrates.some((bitrate) => ![10, 15, 20, 25, 30].includes(bitrate)))
+  throw new Error('SIDECAST_TEST_BITRATES must contain values from 10 to 30 in steps of 5');
 if (!existsSync(binary)) throw new Error('Build Sidecast before running the streaming check');
 const server = spawn(binary, ['--no-tray', '--listen', '127.0.0.1:0', '--data', directory], {
   windowsHide: true,
   stdio: ['ignore', 'pipe', 'pipe'],
+  env: { ...process.env, SIDECAST_WEBVIEW_DATA_DIR: resolve(directory, 'webview') },
 });
 let output = '';
 server.stdout.on('data', (chunk) => {
@@ -203,10 +207,11 @@ try {
     `Streaming artifacts: ${directory}; Chrome ${browser.version()}; ${width}x${height}, ${videoPriority} priority; simulated packet loss ${loss}%`,
   );
   await studio.locator('#video-priority').selectOption(videoPriority);
-  const bitrate = await studio.evaluate(async () =>
-    (await (await fetch('/api/config')).json()).maxVideoBitrate / 1_000_000,
-  );
-  for (const capMbps of [bitrate]) {
+  for (const capMbps of bitrates) {
+    await studio.locator('#bitrate').press('Home');
+    for (let selected = 10; selected < capMbps; selected += 5)
+      await studio.locator('#bitrate').press('ArrowRight');
+    await expect(studio.locator('#bitrate')).toHaveValue(String(capMbps));
     await studio.getByRole('button', { name: 'Начать трансляцию', exact: true }).click();
     const warmupSamples = [];
     const warmupStarted = Date.now();

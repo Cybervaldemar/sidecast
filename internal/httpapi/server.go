@@ -150,8 +150,9 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 }
 
 type negotiation struct {
-	Description webrtc.SessionDescription `json:"description"`
-	Audio       bool                      `json:"audio"`
+	Description  webrtc.SessionDescription `json:"description"`
+	Audio        bool                      `json:"audio"`
+	VideoBitrate int                       `json:"videoBitrate"`
 }
 
 func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
@@ -163,8 +164,15 @@ func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &request) {
 		return
 	}
+	if request.VideoBitrate == 0 {
+		request.VideoBitrate = media.DefaultVideoBitrate
+	}
+	if !media.ValidVideoBitrate(request.VideoBitrate) {
+		fail(w, 400, media.ErrInvalidBitrate.Error())
+		return
+	}
 	id := channels.Token()
-	answer, err := s.Hub.Publish(r.Context(), r.PathValue("nick"), id, request.Audio, request.Description)
+	answer, err := s.Hub.Publish(r.Context(), r.PathValue("nick"), id, request.Audio, request.VideoBitrate, request.Description)
 	if err != nil {
 		if errors.Is(err, media.ErrBusy) {
 			fail(w, 409, err.Error())

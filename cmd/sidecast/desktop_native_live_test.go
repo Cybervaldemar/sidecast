@@ -113,7 +113,7 @@ func TestNativeWindowStreamLive(t *testing.T) {
 	if source == "" {
 		t.Skip("Sidecast test window not open")
 	}
-	session, err := controller.Start("native-smoke", token, source, false, "h264")
+	session, err := controller.Start("native-smoke", token, source, false, "h264", media.DefaultVideoBitrate)
 	if err != nil {
 		t.Fatal(err)
 	}

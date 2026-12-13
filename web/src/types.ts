@@ -24,6 +24,7 @@ export interface ChannelStatus {
 
 export interface StreamSettings {
   videoCodec: 'h265' | 'h264';
+  videoBitrate: 10 | 15 | 20 | 25 | 30;
   videoPriority: 'resolution' | 'motion';
   audioSource: 'window' | 'system';
   sourceId: string;

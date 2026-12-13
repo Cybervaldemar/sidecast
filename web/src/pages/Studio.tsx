@@ -8,7 +8,7 @@ import { usePublisher } from '../hooks/usePublisher';
 import { usePeerStats } from '../hooks/usePeerStats';
 import { useChannelStatus } from '../hooks/useChannelStatus';
 import { useApplication } from '../hooks/useApplication';
-import { loadIdentity, saveIdentity } from '../lib/identity';
+import { clearIdentity, loadIdentity, saveIdentity } from '../lib/identity';
 import type { Identity, ServerConfig, StreamSettings as Settings } from '../types';
 
 export function Studio({
@@ -23,6 +23,7 @@ export function Studio({
   const [saveError, setSaveError] = useState('');
   const [settings, setSettings] = useState<Settings>({
     videoCodec: 'h265',
+    videoBitrate: 20,
     videoPriority: 'motion',
     audioSource: 'system',
     sourceId: '',
@@ -63,6 +64,16 @@ export function Studio({
       setSaveError(
         'Браузер не сохранил ключ. Скачайте его в настройках канала перед закрытием страницы.',
       );
+    }
+  }
+
+  function resetChannel() {
+    try {
+      clearIdentity();
+      setIdentity(null);
+      setSaveError('');
+    } catch {
+      setSaveError('Не удалось сбросить канал на этом устройстве. Попробуйте ещё раз.');
     }
   }
 
@@ -219,6 +230,7 @@ export function Studio({
                 identity={null}
                 config={config}
                 onIdentity={remember}
+                onReset={resetChannel}
                 disabled={!config || busy || updating}
               />
             )}
@@ -233,6 +245,7 @@ export function Studio({
                 identity={identity}
                 config={config}
                 onIdentity={remember}
+                onReset={resetChannel}
                 disabled={!config || busy || updating}
               />
             )}

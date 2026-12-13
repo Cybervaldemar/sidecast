@@ -162,6 +162,36 @@ export function StreamSettings({
             </p>
           </>
         )}
+        <div className="bitrate-heading">
+          <label className="setting-label" htmlFor="bitrate">
+            Целевой максимум видео
+          </label>
+          <output htmlFor="bitrate">{value.videoBitrate} Мбит/с</output>
+        </div>
+        <input
+          id="bitrate"
+          className="bitrate-slider"
+          type="range"
+          min={10}
+          max={30}
+          step={5}
+          value={value.videoBitrate}
+          aria-valuetext={`${value.videoBitrate} Мбит/с`}
+          onChange={(e) =>
+            onChange({ ...value, videoBitrate: Number(e.target.value) as Settings['videoBitrate'] })
+          }
+        />
+        <div className="bitrate-scale" aria-hidden="true">
+          <span>10</span>
+          <span>15</span>
+          <span>20</span>
+          <span>25</span>
+          <span>30</span>
+        </div>
+        <p className="field-hint">
+          Скорость может снижаться из-за сети. Аппаратный кодировщик иногда даёт краткие пики выше
+          выбранного значения.
+        </p>
         <label className="setting-label audio-checkbox">
           <input
             type="checkbox"
@@ -215,8 +245,8 @@ export function StreamSettings({
             разрешение могут снизиться.
           </p>
           <p className="field-hint">
-            Битрейт подбирается автоматически с верхней границей 30 Мбит/с. Для каждого зрителя
-            серверу нужен соответствующий запас исходящей скорости.
+            Битрейт подбирается автоматически с целевым максимумом {value.videoBitrate} Мбит/с. Для
+            каждого зрителя серверу нужен соответствующий запас исходящей скорости.
           </p>
           {!native && (
             <>

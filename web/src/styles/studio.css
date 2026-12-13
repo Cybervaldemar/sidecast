@@ -203,6 +203,16 @@
   font-size: 11px;
   min-height: 37px;
 }
+.channel-reset {
+  margin-top: 12px;
+}
+.channel-reset .button {
+  width: 100%;
+  justify-content: center;
+}
+.channel-reset .field-hint {
+  margin-top: 8px;
+}
 .settings-card {
   padding: 16px;
 }
@@ -227,6 +237,42 @@
 }
 .setting-label:first-of-type {
   margin-top: 0;
+}
+.bitrate-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.bitrate-heading output {
+  color: #e6f2fc;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.settings-card input.bitrate-slider,
+.host-studio input.bitrate-slider {
+  width: 100%;
+  min-height: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  accent-color: #b9d8f1;
+  cursor: pointer;
+}
+.settings-card input.bitrate-slider:focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: 2px;
+}
+.bitrate-scale {
+  display: flex;
+  justify-content: space-between;
+  color: #90a4b9;
+  font-size: 10px;
 }
 .audio-checkbox {
   cursor: pointer;

@@ -18,7 +18,7 @@ func TestNativePublisherForwardsVideoAndStops(t *testing.T) {
 		case keyframe <- struct{}{}:
 		default:
 		}
-	})
+	}, DefaultVideoBitrate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestNativeH264ReachesViewer(t *testing.T) {
 	api := webrtc.NewAPI()
 	hub := New(api, webrtc.Configuration{}, 2)
 	defer hub.Close()
-	publisher, err := hub.PublishNative("h264", "session", false, nil, webrtc.MimeTypeH264)
+	publisher, err := hub.PublishNative("h264", "session", false, nil, DefaultVideoBitrate, webrtc.MimeTypeH264)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestNativeH265ReachesViewer(t *testing.T) {
 	api := webrtc.NewAPI()
 	hub := New(api, webrtc.Configuration{}, 2)
 	defer hub.Close()
-	publisher, err := hub.PublishNative("h265", "session", false, nil, webrtc.MimeTypeH265)
+	publisher, err := hub.PublishNative("h265", "session", false, nil, DefaultVideoBitrate, webrtc.MimeTypeH265)
 	if err != nil {
 		t.Fatal(err)
 	}

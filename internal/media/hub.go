@@ -16,20 +16,27 @@ import (
 var ErrOffline = errors.New("stream_offline")
 var ErrBusy = errors.New("stream_busy")
 var ErrFull = errors.New("viewer_limit")
+var ErrInvalidBitrate = errors.New("invalid_bitrate")
 
+const DefaultVideoBitrate = 20_000_000
 const MaxVideoBitrate = 30_000_000
 
+func ValidVideoBitrate(bitrate int) bool {
+	return bitrate >= 10_000_000 && bitrate <= MaxVideoBitrate && bitrate%5_000_000 == 0
+}
+
 type Session struct {
-	ID             string
-	PC             *webrtc.PeerConnection
-	audio          bool
-	tracks         map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP
-	videoSSRC      uint32
-	viewers        map[string]*webrtc.PeerConnection
-	viewerPacers   map[string]*viewerPacer
-	keyframes      *keyframeRequester
-	nativeKeyframe func()
-	videoCodec     string
+	ID              string
+	PC              *webrtc.PeerConnection
+	audio           bool
+	tracks          map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP
+	videoSSRC       uint32
+	viewers         map[string]*webrtc.PeerConnection
+	viewerPacers    map[string]*viewerPacer
+	keyframes       *keyframeRequester
+	nativeKeyframe  func()
+	videoCodec      string
+	maxVideoBitrate int
 }
 
 type Status struct {
@@ -161,12 +168,15 @@ func watchPeer(pc *webrtc.PeerConnection, cleanup func(), connected ...func()) {
 	})
 }
 
-func (h *Hub) Publish(ctx context.Context, nick, id string, audio bool, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
+func (h *Hub) Publish(ctx context.Context, nick, id string, audio bool, bitrate int, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
+	if !ValidVideoBitrate(bitrate) {
+		return nil, ErrInvalidBitrate
+	}
 	pc, err := h.api.NewPeerConnection(h.config)
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{ID: id, PC: pc, audio: audio, tracks: map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP{}, viewers: map[string]*webrtc.PeerConnection{}, viewerPacers: map[string]*viewerPacer{}}
+	s := &Session{ID: id, PC: pc, audio: audio, tracks: map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP{}, viewers: map[string]*webrtc.PeerConnection{}, viewerPacers: map[string]*viewerPacer{}, maxVideoBitrate: bitrate}
 	s.keyframes = &keyframeRequester{interval: time.Second, send: func() { h.sendKeyframe(nick, s) }}
 	h.mu.Lock()
 	if h.sessions[nick] != nil || len(h.sessions) >= 32 {
@@ -246,7 +256,10 @@ type NativePublisher struct {
 	codec              string
 }
 
-func (h *Hub) PublishNative(nick, id string, audio bool, keyframe func(), codec ...string) (*NativePublisher, error) {
+func (h *Hub) PublishNative(nick, id string, audio bool, keyframe func(), bitrate int, codec ...string) (*NativePublisher, error) {
+	if !ValidVideoBitrate(bitrate) {
+		return nil, ErrInvalidBitrate
+	}
 	videoCodec := webrtc.MimeTypeVP8
 	capability := webrtc.RTPCodecCapability{MimeType: videoCodec, ClockRate: 90000}
 	if len(codec) != 0 && codec[0] == webrtc.MimeTypeH264 {
@@ -267,7 +280,7 @@ func (h *Hub) PublishNative(nick, id string, audio bool, keyframe func(), codec 
 			return nil, err
 		}
 	}
-	s := &Session{ID: id, audio: audio, tracks: map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP{webrtc.RTPCodecTypeVideo: video}, viewers: map[string]*webrtc.PeerConnection{}, viewerPacers: map[string]*viewerPacer{}, nativeKeyframe: keyframe, videoCodec: videoCodec}
+	s := &Session{ID: id, audio: audio, tracks: map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP{webrtc.RTPCodecTypeVideo: video}, viewers: map[string]*webrtc.PeerConnection{}, viewerPacers: map[string]*viewerPacer{}, nativeKeyframe: keyframe, videoCodec: videoCodec, maxVideoBitrate: bitrate}
 	if audioTrack != nil {
 		s.tracks[webrtc.RTPCodecTypeAudio] = audioTrack
 	}
@@ -352,11 +365,12 @@ func (h *Hub) TargetBitrate(nick, sessionID string) (int, error) {
 		return 0, ErrOffline
 	}
 	pacers := make([]*viewerPacer, 0, len(s.viewerPacers))
+	maxBitrate := s.maxVideoBitrate
 	for _, pacer := range s.viewerPacers {
 		pacers = append(pacers, pacer)
 	}
 	h.mu.Unlock()
-	target := MaxVideoBitrate
+	target := maxBitrate
 	for _, pacer := range pacers {
 		if estimate, ok := pacer.feedbackTarget(); ok {
 			target = min(target, estimate*9/10)

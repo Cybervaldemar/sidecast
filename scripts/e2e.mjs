@@ -17,7 +17,7 @@ let server;
 let serverOutput = '';
 function startServer(listen = ':18080') {
   serverOutput = '';
-  server = spawn(binary,['--no-tray','--listen',listen,'--data',data],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+  server = spawn(binary,['--no-tray','--listen',listen,'--data',data],{windowsHide:true,stdio:['ignore','pipe','pipe'],env:{...process.env,SIDECAST_WEBVIEW_DATA_DIR:resolve(data,'webview')}});
   server.stdout.on('data',chunk => { serverOutput += chunk; });
   server.stderr.on('data',chunk => process.stderr.write(chunk));
 }
@@ -182,7 +182,13 @@ try {
   await expect(studio.getByRole('link', { name: 'Sidecast — главная', exact: true })).toBeVisible();
   await expect(studio.getByRole('heading',{name:'Студия',exact:true})).toBeVisible();
   await expect(studio.locator('#video-priority')).toHaveValue('motion');
-  await expect(studio.locator('#bitrate')).toHaveCount(0);
+  await expect(studio.locator('#bitrate')).toHaveValue('20');
+  await expect(studio.locator('#bitrate')).toHaveAttribute('step','5');
+  await studio.locator('#bitrate').focus();
+  await studio.locator('#bitrate').press('ArrowRight');
+  await expect(studio.locator('#bitrate')).toHaveValue('25');
+  await studio.locator('#bitrate').press('ArrowLeft');
+  await expect(studio.locator('#bitrate')).toHaveValue('20');
   await expect(studio.getByRole('button',{name:'Со звуком',exact:true})).toHaveCount(0);
   await expect(studio.getByRole('button',{name:'Без звука',exact:true})).toHaveCount(0);
   await expect(studio.getByRole('button',{name:'Звук ПК',exact:true})).toHaveAttribute('aria-pressed','true');
@@ -216,7 +222,7 @@ try {
   await expect.poll(() => studio.evaluate(() => {
     const sender = window.__testPeers.at(-1)?.getSenders().find(value => value.track?.kind === 'video');
     return sender?.getParameters().encodings[0]?.maxBitrate;
-  })).toBe(30_000_000);
+  })).toBe(20_000_000);
   await expect.poll(() => viewer.locator('video').evaluate(video => video.videoWidth),{timeout:25000}).toBe(1920);
   await expect.poll(() => viewer.locator('video').evaluate(video => video.getVideoPlaybackQuality().totalVideoFrames),{timeout:10000}).toBeGreaterThan(10);
   const viewerVideo = viewer.locator('.watch-player video');
@@ -254,19 +260,31 @@ try {
   await studio.getByRole('button',{name:'Завершить эфир',exact:true}).click();
   await expect.poll(() => viewer.evaluate(() => document.fullscreenElement === null)).toBe(true);
   await expect(viewer.getByRole('heading',{name:'test-streamer сейчас не в эфире'})).toBeVisible({timeout:12000});
+  await studio.locator('#bitrate').press('End');
+  await expect(studio.locator('#bitrate')).toHaveValue('30');
   await studio.getByRole('button',{name:'Звук окна',exact:true}).click();
   await expect(studio.getByRole('button',{name:'Звук окна',exact:true})).toHaveAttribute('aria-pressed','true');
   await studio.getByRole('button',{name:'Начать трансляцию',exact:true}).click();
   await decodedVideo(viewer);
+  await expect.poll(() => studio.evaluate(() => {
+    const sender = window.__testPeers.at(-1)?.getSenders().find(value => value.track?.kind === 'video');
+    return sender?.getParameters().encodings[0]?.maxBitrate;
+  })).toBe(30_000_000);
   expect(await studio.evaluate(() => window.__testCaptureOptions.at(-1))).toMatchObject({
     audio:true,systemAudio:'exclude',windowAudio:'window',monitorTypeSurfaces:'exclude',
   });
   await studio.getByRole('button',{name:'Завершить эфир',exact:true}).click();
   await expect(viewer.getByRole('heading',{name:'test-streamer сейчас не в эфире'})).toBeVisible({timeout:12000});
+  await studio.locator('#bitrate').press('Home');
+  await expect(studio.locator('#bitrate')).toHaveValue('10');
   await studio.getByRole('button',{name:'Звук ПК',exact:true}).click();
   await studio.evaluate(() => history.replaceState(null,'','?capture=noaudio-all'));
   await studio.getByRole('button',{name:'Начать трансляцию',exact:true}).click();
   await decodedVideo(viewer);
+  await expect.poll(() => studio.evaluate(() => {
+    const sender = window.__testPeers.at(-1)?.getSenders().find(value => value.track?.kind === 'video');
+    return sender?.getParameters().encodings[0]?.maxBitrate;
+  })).toBe(10_000_000);
   expect(await studio.evaluate(() => window.__testCaptureOptions.at(-1))).toMatchObject({
     audio:true,systemAudio:'include',windowAudio:'system',
   });
@@ -353,6 +371,18 @@ try {
   }
   await expect(networkPage.getByRole('button',{name:'Выключить приложение',exact:true})).toHaveCount(0);
   await networkPage.screenshot({path:resolve(output,'studio-lan.png'),fullPage:true});
+  const networkIdentity = await networkPage.evaluate(() => JSON.parse(localStorage.getItem('sidecast.identity.v2')));
+  await networkPage.evaluate(value => localStorage.setItem('lanplay.identity.v2', JSON.stringify(value)), networkIdentity);
+  networkPage.once('dialog', dialog => dialog.accept());
+  await networkPage.getByRole('button',{name:'Сбросить канал',exact:true}).click();
+  await expect(networkPage.getByLabel('Никнейм',{exact:true})).toBeVisible();
+  expect(await networkPage.evaluate(() => [localStorage.getItem('sidecast.identity.v2'), localStorage.getItem('lanplay.identity.v2')])).toEqual([null,null]);
+  await networkPage.reload();
+  await networkPage.getByLabel('Никнейм',{exact:true}).fill('lan-streamer');
+  await networkPage.getByText('У меня уже есть канал',{exact:true}).click();
+  await networkPage.getByLabel('Ключ владельца',{exact:true}).fill(networkIdentity.token);
+  await networkPage.getByRole('button',{name:'Создать канал',exact:true}).click();
+  expect(await copyStreamLink(networkPage,'lan-streamer')).toBe(`${networkURL.origin}/watch/lan-streamer`);
   const localPage = await networkContext.newPage();
   await localPage.goto(localStudio);
   expect(await localPage.evaluate(() => window.isSecureContext && typeof navigator.mediaDevices?.getDisplayMedia === 'function')).toBe(true);
@@ -365,6 +395,6 @@ try {
   })]);
   expect(networkExitCode).toBe(0);
   expect(errors).toEqual([]);
-  const result = {passed:true,checks:['Sidecast page title and branding','localhost publisher → LAN HTTP viewer with decoded video, nonzero audio energy, independent left/right stereo → offline → live','ownership persists across process restart','legacy LANPlay identity remains usable after renaming','same viewer page reconnects after server restart','status request failures, LAN metadata changes and recovered ICE transitions preserve the existing viewer connection','nickname takeover denied','viewer fits desktop, laptop, portrait and landscape phones down to 320px without scrolling','viewer uses native video controls without a live badge or custom toolbar','video enters fullscreen, follows browser exit, and exits when the stream ends','application button stops a live stream and exits the process with code 0','viewer has no shutdown button','studio launch URL uses localhost and exposes the normal browser capture API','discovered LAN address opens the panel and generates share links over HTTP','shutdown is available through localhost only','no page errors'],networkCapture,screenshots:output,dataDirectory:data};
+  const result = {passed:true,checks:['Sidecast page title and branding','localhost publisher → LAN HTTP viewer with decoded video, nonzero audio energy, independent left/right stereo → offline → live','video bitrate slider defaults to 20 Mbit/s and applies 10, 25 and 30 Mbit/s settings','ownership persists across process restart','legacy LANPlay identity remains usable after renaming','same viewer page reconnects after server restart','status request failures, LAN metadata changes and recovered ICE transitions preserve the existing viewer connection','nickname takeover denied','viewer fits desktop, laptop, portrait and landscape phones down to 320px without scrolling','viewer uses native video controls without a live badge or custom toolbar','video enters fullscreen, follows browser exit, and exits when the stream ends','application button stops a live stream and exits the process with code 0','viewer has no shutdown button','studio launch URL uses localhost and exposes the normal browser capture API','discovered LAN address opens the panel and generates share links over HTTP','channel reset clears current and legacy keys and recovery restores the channel','shutdown is available through localhost only','no page errors'],networkCapture,screenshots:output,dataDirectory:data};
   writeFileSync(resolve(output, 'results.json'),JSON.stringify(result,null,2)); console.log(JSON.stringify(result,null,2));
 } finally { await browser?.close(); await stopServer(); }

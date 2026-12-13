@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Check, Copy, Download, KeyRound, Link2 } from 'lucide-react';
+import { ArrowRight, Check, Copy, Download, KeyRound, Link2, RotateCcw } from 'lucide-react';
 import { claimChannel, errorMessage } from '../lib/api';
 import type { Identity, ServerConfig } from '../types';
 
@@ -28,11 +28,13 @@ export function ChannelCard({
   identity,
   config,
   onIdentity,
+  onReset,
   disabled,
 }: {
   identity: Identity | null;
   config: ServerConfig | null;
   onIdentity: (identity: Identity) => void;
+  onReset: () => void;
   disabled: boolean;
 }) {
   const [nickname, setNickname] = useState('');
@@ -91,6 +93,17 @@ export function ChannelCard({
     anchor.download = `sidecast-${identity!.nickname}-key.json`;
     anchor.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function reset() {
+    if (!identity || disabled) return;
+    if (
+      !window.confirm(
+        `Сбросить @${identity.nickname} на этом устройстве? Сохраните ключ владельца перед сбросом, если хотите вернуться к этому каналу.`,
+      )
+    )
+      return;
+    onReset();
   }
 
   return (
@@ -166,6 +179,15 @@ export function ChannelCard({
               />
             </label>
           </details>
+          <div className="channel-reset">
+            <button className="button secondary" type="button" onClick={reset} disabled={disabled}>
+              <RotateCcw size={15} /> Сбросить канал
+            </button>
+            <p className="field-hint">
+              Удалит сохранённые имя и ключ на этом устройстве. Сам канал останется доступен по
+              старому ключу.
+            </p>
+          </div>
         </>
       ) : (
         <>

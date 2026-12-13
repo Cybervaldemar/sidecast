@@ -27,6 +27,7 @@ interface NativeCapture {
     sourceId: string,
     audio: boolean,
     codec: 'h265' | 'h264',
+    bitrate: number,
   ): Promise<string>;
   Stop(): Promise<void>;
   Status(): Promise<NativeStatus>;
